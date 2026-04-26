@@ -1,133 +1,174 @@
-# 国际象棋神经网络推理原型
+# 国际象棋神经网络推理 + 训练原型
 
-一个轻量级的国际象棋神经网络推理演示，使用纯 NumPy 实现。
+一个完整的 AlphaZero 风格国际象棋神经网络实现，支持自对弈训练。
 
 ## 特性
 
-- **棋盘表示**: 斯坦利表示法 (18 个 8x8 平面)
-- **神经网络**: 全连接网络 (3 层隐藏层，每层 256 单元)
-- **MCTS**: 使用 PUCT 算法的蒙特卡洛树搜索
-- **纯 Python**: 仅依赖 NumPy，无需 GPU
-
-## 安装
-
-```bash
-# 创建虚拟环境
-python3 -m venv venv
-source venv/bin/activate  # Linux/Mac
-# 或: venv\Scripts\activate  # Windows
-
-# 安装依赖
-pip install numpy
-
-# 或者使用 requirements.txt
-pip install -r requirements.txt
-```
-
-## 运行
-
-```bash
-# 标准开局 (100 次模拟)
-python main.py
-
-# 特定局面
-python main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
-
-# 调整模拟次数
-python main.py --sims 200
-
-# 连续走棋演示
-python main.py --demo
-```
+- **斯坦利表示法**: 18 通道 8×8 棋盘编码
+- **ResNet 架构**: 8 个残差块，128 通道
+- **MCTS**: PUCT 算法蒙特卡洛树搜索
+- **数据增强**: 镜像翻转增加训练数据
+- **GPU 支持**: PyTorch + CUDA 加速
 
 ## 项目结构
 
 ```
 chess-mcts-prototype/
-├── chess_types.py    # 棋盘状态、着法定义、常量
-├── move_encoding.py  # 着法到索引的映射
-├── network.py        # 神经网络 (全连接网络 + Policy/Value Head)
-├── mcts.py           # 蒙特卡洛树搜索 (PUCT 算法)
-├── main.py           # 主程序入口
-├── requirements.txt
+├── chess_types.py     # 棋盘状态、着法、FEN 解析
+├── game_state.py     # 游戏状态、终局判定、重复检测
+├── move_encoding.py  # 着法编码
+├── network_pytorch.py # PyTorch ResNet 网络
+├── self_play.py     # 自对弈数据生成
+├── trainer.py       # 训练器
+├── main.py          # 推理入口 (随机权重测试)
+├── main_train.py    # 训练入口
+├── models/          # 保存的模型权重
 └── README.md
 ```
 
-## 技术细节
+## 快速开始
 
-### 斯坦利表示法 (Stanley Encoding)
+### 1. 安装依赖
 
-棋盘用 18 个 8×8 二值平面表示:
+```bash
+# 创建虚拟环境
+python3 -m venv venv
+source venv/bin/activate
+
+# 安装 PyTorch (需要 CUDA)
+pip install torch
+
+# 或者使用 requirements.txt
+pip install -r requirements.txt
+```
+
+### 2. 测试模式 (验证流程)
+
+```bash
+# 生成少量数据测试训练流程
+python main_train.py --test
+```
+
+### 3. 开始训练
+
+```bash
+# 默认参数 (100 迭代, 100 局/迭代, 200 MCTS 模拟)
+python main_train.py
+
+# 自定义参数
+python main_train.py --iterations 200 --games 50 --sims 100 --batch-size 128
+
+# 从检查点恢复
+python main_train.py --resume
+```
+
+### 4. 查看模型
+
+```bash
+ls -la models/
+# model_best.pt   - 最佳模型
+# model_latest.pt - 最新模型
+# model_iter_*.pt - 每轮检查点
+```
+
+## 训练参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--iterations` | 100 | 训练迭代次数 |
+| `--games` | 100 | 每次迭代自对弈局数 |
+| `--sims` | 200 | 每步 MCTS 模拟次数 |
+| `--max-moves` | 400 | 每局最大步数 |
+| `--batch-size` | 256 | 训练批量大小 |
+| `--lr` | 0.001 | 学习率 |
+| `--blocks` | 8 | 残差块数量 |
+| `--channels` | 128 | 通道数 |
+
+## AlphaZero 架构
+
+### 神经网络
+
+```
+输入: [batch, 18, 8, 8] 斯坦利表示法
+  ↓
+Conv3x3 (18 → 128) + BN + ReLU
+  ↓
+残差块 × 8:
+  └─ Conv3x3 (128 → 128) + BN + ReLU
+  └─ Conv3x3 (128 → 128) + BN + ReLU
+  └─ 跳跃连接 (+)
+  └─ ReLU
+  ↓
+策略头:
+  └─ Conv1x1 (128 → 2) + BN + ReLU
+  └─ 展平 → FC(128 → 1792) → Softmax
+  ↓
+价值头:
+  └─ Conv1x1 (128 → 1) + BN + ReLU
+  └─ 展平 → FC(128 → 64) → ReLU
+  └─ FC(64 → 1) → Tanh
+  ↓
+输出: policy [batch, 1792], value [batch, 1]
+```
+
+### 训练流程
+
+```
+迭代循环:
+  1. 自对弈生成数据
+     - 使用当前网络
+     - MCTS 搜索 (PUCT 算法)
+     - 记录每步的 (state, policy, value)
+     - 数据增强: 镜像翻转
+  
+  2. 训练网络
+     - 策略损失: 交叉熵
+     - 价值损失: MSE
+     - 梯度裁剪: max_norm=1.0
+  
+  3. 保存检查点
+     - model_latest.pt
+     - model_best.pt (如果 loss 下降)
+```
+
+## 斯坦利表示法
 
 | 平面 | 内容 |
 |------|------|
 | 0-5 | 白方 兵/马/象/车/后/王 |
 | 6-11 | 黑方 兵/马/象/车/后/王 |
-| 12 | 所有棋子 (用于检测重复) |
+| 12 | 所有棋子 |
 | 13-16 | 易位权利 WK/WQ/BK/BQ |
-| 17 | 吃过路兵目标列 |
+| 17 | 吃过路兵 |
 
-### 神经网络架构
+## 终局判定
 
-```
-输入: [batch, 18, 8, 8]
-  ↓
-展平: [batch, 1152]
-  ↓
-FC(1152 → 256) + ReLU
-  ↓
-FC(256 → 256) + ReLU
-  ↓
-FC(256 → 256) + ReLU
-  ↓
-┌─→ 策略头: FC(256 → 1792) → Softmax
-└─→ 价值头: FC(256 → 1) → Tanh
-  ↓
-输出: policy [batch, 1792], value [batch, 1]
-```
+- **三次重复**: 同一局面出现 3 次 → 和棋
+- **50 步规则**: 100 步无吃子/兵移动 → 和棋
+- **将死**: 无合法着法且被将军 → 负
+- **僵局**: 无合法着法但未被将军 → 和棋
 
-### PUCT 选点算法
+## 硬件要求
 
-```
-score(a) = Q(s,a) + U(s,a)
-
-其中:
-- Q(s,a) = W(s,a) / N(s,a)  (平均动作价值)
-- U(s,a) = c_puct × P(s,a) × √(ΣN) / (1 + N(s,a))  (探索项)
-
-参数:
-- c_puct = 1.25  (探索常数)
-```
-
-### 着法编码
-
-使用 from_square × 64 + to_square 的映射编码着法，有效着法约 1792 个。
-
-## 性能
-
-- CPU 运行: 约 1000-2000 模拟/秒
-- 默认 100 次模拟: 约 0.1 秒出一着
-- 内存占用: < 50MB
+- **GPU**: 推荐 NVIDIA GPU，8GB+ 显存
+- **内存**: 16GB+ (自对弈需要大量内存)
+- **存储**: ~1GB (保存多个检查点)
 
 ## 局限性
 
-⚠️ **这是一个原型系统，存在以下限制:**
+⚠️ **这是一个原型系统:**
 
-1. **随机权重**: 网络权重为随机初始化，未经过训练
-2. **简化架构**: 使用全连接层代替卷积，可能不如卷积网络有效
-3. **不检测重复局面**: 无三次重复检测
-
-**本项目仅用于学习和演示目的，不能作为真正的国际象棋引擎使用。**
+1. **简化着法编码**: 使用 from_sq×64+to_sq，未完全覆盖所有特殊着法
+2. **无搜索深度限制**: 可能产生超长搜索链
+3. **训练数据有限**: 默认 100 局/迭代，需要大量迭代才能学到好棋
 
 ## 扩展方向
 
-如需进一步完善，可考虑:
-
-1. 使用 PyTorch/TensorFlow 实现以支持 GPU 和卷积层
-2. 实现真正的 AlphaZero 训练流程
-3. 添加更完善的着法编码 (升变、易位等)
-4. 实现局面哈希表 (Transposition Table)
-5. 添加 AB 剪枝或神经网络的并行评估
+- 添加升变着法编码
+- 实现置换表 (Transposition Table)
+- 支持分布式自对弈
+- 添加对抗训练
+- 实现真正的 Zobrist 哈希
 
 ## 许可证
 

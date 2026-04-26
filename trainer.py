@@ -1,0 +1,300 @@
+"""
+训练器 - AlphaZero 风格训练循环
+
+训练流程:
+1. 自对弈生成数据
+2. 训练网络
+3. 评估并保存最佳模型
+"""
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import numpy as np
+import os
+import time
+from typing import List, Dict, Tuple, Optional
+
+from network_pytorch import ChessNet, NUM_MOVES
+from self_play import generate_self_play_data
+
+
+class ChessDataset(Dataset):
+    """训练数据集"""
+    
+    def __init__(self, game_data: List[Dict]):
+        self.game_data = game_data
+        
+    def __len__(self) -> int:
+        return len(self.game_data)
+    
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        sample = self.game_data[idx]
+        
+        state = torch.from_numpy(sample['state'])  # [18, 8, 8]
+        policy = torch.from_numpy(sample['policy'])  # [num_moves]
+        value = torch.tensor([sample['value']], dtype=torch.float32)  # [1]
+        
+        return state, policy, value
+
+
+class Trainer:
+    """
+    AlphaZero 风格训练器
+    """
+    
+    def __init__(
+        self,
+        net: ChessNet,
+        device: torch.device,
+        lr: float = 0.001,
+        batch_size: int = 256,
+        num_workers: int = 4,
+        model_dir: str = "models"
+    ):
+        self.net = net
+        self.device = device
+        self.lr = lr
+        self.batch_size = batch_size
+        self.num_workers = num_workers
+        self.model_dir = model_dir
+        
+        # 优化器
+        self.optimizer = optim.Adam(net.parameters(), lr=lr)
+        
+        # 学习率调度
+        self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=100, gamma=0.9)
+        
+        # 创建模型目录
+        os.makedirs(model_dir, exist_ok=True)
+        
+        # 最佳模型
+        self.best_loss = float('inf')
+        
+    def train_step(self, states: torch.Tensor, target_policies: torch.Tensor, 
+                   target_values: torch.Tensor) -> Tuple[float, float, float]:
+        """
+        单个训练步骤
+        
+        Args:
+            states: [batch, 18, 8, 8]
+            target_policies: [batch, num_moves]
+            target_values: [batch, 1]
+            
+        Returns:
+            (total_loss, policy_loss, value_loss)
+        """
+        self.net.train()
+        
+        states = states.to(self.device)
+        target_policies = target_policies.to(self.device)
+        target_values = target_values.to(self.device)
+        
+        # 前向传播
+        pred_policies, pred_values = self.net(states)
+        
+        # 策略损失 (交叉熵)
+        policy_loss = -torch.sum(target_policies * torch.log(pred_policies + 1e-8)) / states.size(0)
+        
+        # 价值损失 (MSE)
+        value_loss = torch.mean((pred_values - target_values) ** 2)
+        
+        # 总损失
+        total_loss = policy_loss + value_loss
+        
+        # 反向传播
+        self.optimizer.zero_grad()
+        total_loss.backward()
+        
+        # 梯度裁剪
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), max_norm=1.0)
+        
+        self.optimizer.step()
+        
+        return float(total_loss), float(policy_loss), float(value_loss)
+    
+    def train_epoch(self, game_data: List[Dict]) -> Tuple[float, float, float]:
+        """
+        训练一个 epoch
+        """
+        dataset = ChessDataset(game_data)
+        dataloader = DataLoader(
+            dataset, 
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers,
+            pin_memory=True
+        )
+        
+        total_loss = 0.0
+        total_policy_loss = 0.0
+        total_value_loss = 0.0
+        num_batches = 0
+        
+        for states, target_policies, target_values in dataloader:
+            loss, policy_loss, value_loss = self.train_step(
+                states, target_policies, target_values
+            )
+            total_loss += loss
+            total_policy_loss += policy_loss
+            total_value_loss += value_loss
+            num_batches += 1
+            
+        avg_loss = total_loss / num_batches
+        avg_policy_loss = total_policy_loss / num_batches
+        avg_value_loss = total_value_loss / num_batches
+        
+        return avg_loss, avg_policy_loss, avg_value_loss
+    
+    def save_model(self, path: str):
+        """保存模型"""
+        torch.save({
+            'net_state_dict': self.net.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'scheduler_state_dict': self.scheduler.state_dict(),
+            'best_loss': self.best_loss
+        }, path)
+        
+    def load_model(self, path: str):
+        """加载模型"""
+        checkpoint = torch.load(path, map_location=self.device)
+        self.net.load_state_dict(checkpoint['net_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        self.best_loss = checkpoint.get('best_loss', float('inf'))
+
+
+def train(
+    net: ChessNet,
+    device: torch.device,
+    iterations: int = 100,
+    games_per_iteration: int = 100,
+    simulations_per_move: int = 200,
+    max_moves_per_game: int = 400,
+    lr: float = 0.001,
+    batch_size: int = 256,
+    model_dir: str = "models",
+    checkpoint_every: int = 10,
+    verbose: bool = True
+) -> ChessNet:
+    """
+    主训练循环
+    
+    Args:
+        net: 神经网络
+        device: CUDA 设备
+        iterations: 训练迭代次数
+        games_per_iteration: 每次迭代自对弈的局数
+        simulations_per_move: 每步的 MCTS 模拟次数
+        max_moves_per_game: 每局最大步数
+        lr: 学习率
+        batch_size: 批量大小
+        model_dir: 模型保存目录
+        checkpoint_every: 每隔几次迭代保存检查点
+        verbose: 是否打印详细信息
+        
+    Returns:
+        训练好的网络
+    """
+    trainer = Trainer(net, device, lr=lr, batch_size=batch_size, model_dir=model_dir)
+    
+    for iteration in range(1, iterations + 1):
+        iter_start = time.time()
+        
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"Iteration {iteration}/{iterations}")
+            print(f"{'='*60}")
+        
+        # 1. 自对弈生成数据
+        if verbose:
+            print(f"\n[1/3] Self-play ({games_per_iteration} games, {simulations_per_move} sims/move)...")
+            
+        game_data, stats = generate_self_play_data(
+            net=net,
+            device=device,
+            num_games=games_per_iteration,
+            simulations=simulations_per_move,
+            max_moves=max_moves_per_game,
+            verbose=verbose
+        )
+        
+        if verbose:
+            print(f"  Games: {stats['total_games']}, "
+                  f"White: {stats['white_wins']}, "
+                  f"Black: {stats['black_wins']}, "
+                  f"Draws: {stats['draws']}")
+            print(f"  Total samples: {len(game_data)}")
+        
+        # 2. 训练网络
+        if verbose:
+            print(f"\n[2/3] Training ({len(game_data)} samples, batch_size={batch_size})...")
+            
+        train_start = time.time()
+        avg_loss, policy_loss, value_loss = trainer.train_epoch(game_data)
+        trainer.scheduler.step()
+        
+        if verbose:
+            print(f"  Loss: {avg_loss:.4f} (policy: {policy_loss:.4f}, value: {value_loss:.4f})")
+            print(f"  LR: {trainer.scheduler.get_last_lr()[0]:.6f}")
+            print(f"  Time: {time.time() - train_start:.1f}s")
+        
+        # 3. 保存模型
+        if verbose:
+            print(f"\n[3/3] Saving model...")
+            
+        model_path = os.path.join(model_dir, f"model_iter_{iteration}.pt")
+        trainer.save_model(model_path)
+        
+        # 保存最新模型
+        latest_path = os.path.join(model_dir, "model_latest.pt")
+        trainer.save_model(latest_path)
+        
+        # 保存最佳模型
+        if avg_loss < trainer.best_loss:
+            trainer.best_loss = avg_loss
+            best_path = os.path.join(model_dir, "model_best.pt")
+            trainer.save_model(best_path)
+            if verbose:
+                print(f"  Saved best model (loss: {avg_loss:.4f})")
+        else:
+            if verbose:
+                print(f"  Skipped (loss: {avg_loss:.4f} >= best: {trainer.best_loss:.4f})")
+                
+        iter_time = time.time() - iter_start
+        if verbose:
+            print(f"\nIteration time: {iter_time:.1f}s")
+            print(f"Estimated remaining: {iter_time * (iterations - iteration) / 3600:.1f} hours")
+            
+    return net
+
+
+if __name__ == "__main__":
+    import torch
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
+    # 测试训练
+    net = ChessNet().to(device)
+    
+    # 生成少量测试数据
+    print("\nGenerating test data...")
+    game_data, stats = generate_self_play_data(
+        net, device, num_games=2, simulations=20, max_moves=20, verbose=False
+    )
+    print(f"Generated {len(game_data)} samples")
+    
+    # 测试训练步骤
+    print("\nTesting training step...")
+    trainer = Trainer(net, device)
+    
+    states = torch.randn(32, 18, 8, 8).to(device)
+    policies = torch.rand(32, NUM_MOVES).to(device)
+    policies = policies / policies.sum(dim=1, keepdim=True)
+    values = torch.randn(32, 1).to(device)
+    
+    loss, p_loss, v_loss = trainer.train_step(states, policies, values)
+    print(f"  Loss: {loss:.4f}, Policy: {p_loss:.4f}, Value: {v_loss:.4f}")
+    
+    print("\nTest passed!")
