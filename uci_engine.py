@@ -408,16 +408,23 @@ class UCIEngine:
     def _send_info(self, depth: int, seldepth: int, nodes: int,
                    nps: float, pv_moves: List[Move],
                    multipv_idx: int = 1, eval_score: float = 0.0):
-        """发送 info 行"""
+        """发送 info 行，包含 WDL 数据"""
         uci_moves = [self._format_uci_move(m) for m in pv_moves]
         pv_str = ' '.join(uci_moves) if uci_moves else ''
 
-        # cp score 或 mate score
-        # 评估值从黑方视角转换为 centipawn: cp = int(eval * 100)
-        # 简单处理，直接用原始值
+        # WDL: Win/Draw/Loss 概率 (UCI 协议，整数，千分比)
+        # eval_score 是 MCTS value head 输出 (0~1)，0.5=均势
+        # 估算胜率，然后从 1000 中分配赢/平/负
+        win_prob = max(0.0, min(1.0, eval_score))
+        win = int(win_prob * 1000)
+        loss = int((1.0 - win_prob) * 1000)
+        draw = max(0, 1000 - win - loss)
+
         line = (f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                  f"nps {int(nps)} multipv {multipv_idx} "
-                 f"score cp {int(eval_score * 100)} pv {pv_str}")
+                 f"score cp {int(eval_score * 100)} "
+                 f"wdl {win} {draw} {loss} "
+                 f"pv {pv_str}")
         self._output(line)
 
     def _build_pv(self, node: MCTSNode, move: Move) -> List[Move]:
