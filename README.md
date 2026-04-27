@@ -275,6 +275,85 @@ echo -e "uci\nisready\nposition startpos moves e2e4\ngo depth 5\nquit" \
 3. 在 Nibbler 中连接 `localhost:9876`
 
 **HTTP 远程桥接**：
+
+---
+
+### Windows Nibbler 连接（uci_bridge.exe）
+
+Windows 版 Nibbler 只能选择本地 `.exe` 文件作为引擎，无法直接通过 TCP 连接远程 UCI 引擎。
+`uci_bridge.exe` 作为一个本地"桥"程序，将 Nibbler 的 stdin/stdout UCI 协议转为 TCP 连接到 WSL 中运行的引擎。
+
+```
+[Nibbler Windows] --stdin/stdout UCI--> [uci_bridge.exe] --TCP--> [uci_engine.py :9876 (WSL)]
+```
+
+#### 准备工作
+
+1. **确保 WSL IP 可达**：
+   ```bash
+   hostname -I | awk '{print $1}'
+   ```
+   记录输出的 IP 地址，例如 `172.17.173.208`。
+
+2. **在 WSL 中启动引擎 TCP 服务器**：
+   ```bash
+   cd ~/chess-mcts-prototype
+   python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
+   ```
+
+#### 编译 bridge（Windows PowerShell）
+
+```powershell
+# 1. 打开 PowerShell，进入 bridge 目录
+cd bridge
+
+# 2. 运行编译脚本（推荐）
+.\build.ps1
+
+# 或者用 .NET Framework CSC（需 Visual Studio Developer Prompt）
+.\build.bat
+```
+
+> 编译产物：`bridge/uci_bridge.exe`
+
+#### 使用 bridge
+
+```batch
+# 3. 在 Windows cmd/PowerShell 中运行 bridge
+uci_bridge.exe <WSL_IP> 9876
+
+# 例如：
+uci_bridge.exe 172.17.173.208 9876
+```
+
+#### 在 Nibbler 中配置引擎
+
+1. 打开 Nibbler → Settings → Engines → Add Engine
+2. 选择 "Executable" 类型
+3. 浏览并选择 `uci_bridge.exe` 的完整路径
+4. 引擎名称填 `ChessMCTS`（可选）
+5. 确认添加，然后在引擎列表中启用
+
+> **注意**：首次运行时，Windows 防火墙可能会弹出提示，选择"允许访问"即可。
+
+#### 工作原理
+
+- bridge 接收 Nibbler 通过 stdin 发送的 UCI 命令（如 `position startpos moves e2e4`）
+- 将命令通过 TCP 转发给 WSL 中的 `uci_engine.py`
+- 将引擎的 UCI 响应（如 `info depth ...`、`bestmove e2e4`）从 TCP 接收后写入 stdout
+- 收到 `quit` 命令后优雅退出
+
+#### 常见问题
+
+| 问题 | 解决方案 |
+|------|---------|
+| "Connection failed" | 检查 WSL IP 是否正确，确保引擎已启动并监听 0.0.0.0 |
+| 防火墙阻止 | 在 Windows 防火墙中允许 `uci_bridge.exe` 的公用网络访问 |
+| 连接后无响应 | 检查 WSL 防火墙 `sudo iptables -L` 或暂时关闭 `sudo iptables -F` |
+
+---
+
+**HTTP 远程桥接**：
 1. 启动桥接服务器：
    ```bash
    python3 uci_server.py --model models/model_latest.pt --port 8080 --host 0.0.0.0
