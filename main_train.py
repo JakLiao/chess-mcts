@@ -9,6 +9,7 @@
     python main_train.py --sims 100           # MCTS 模拟次数
     python main_train.py --resume             # 从最新检查点恢复
     python main_train.py --test               # 测试模式 (生成少量数据)
+    python main_train.py --workers 8          # 并行 self-play worker 数量
 """
 import argparse
 import torch
@@ -19,7 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from network_pytorch import ChessNet
-from trainer import train
+from trainer import train, Trainer
 
 
 def parse_args():
@@ -38,8 +39,8 @@ def parse_args():
                         help='训练批量大小 (default: 256)')
     parser.add_argument('--lr', type=float, default=0.001,
                         help='学习率 (default: 0.001)')
-    parser.add_argument('--workers', type=int, default=4,
-                        help='DataLoader 工作进程数 (default: 4)')
+    parser.add_argument('--workers', type=int, default=8,
+                        help='Self-play 并行 worker 数量 (default: 8, 0=禁用并行)')
     
     # 模型参数
     parser.add_argument('--channels', type=int, default=128,
@@ -47,9 +48,22 @@ def parse_args():
     parser.add_argument('--blocks', type=int, default=8,
                         help='残差块数量 (default: 8)')
     
+    # 预训练参数
+    parser.add_argument('--pretrain', action='store_true',
+                        help='启用预训练模式')
+    parser.add_argument('--pretrain-data', type=str, default='data/polgar_puzzles.json',
+                        help='预训练数据路径或 URL (default: data/polgar_puzzles.json)')
+    parser.add_argument('--pretrain-epochs', type=int, default=5,
+                        help='预训练轮数 (default: 5)')
+    parser.add_argument('--pretrain-games', type=int, default=100000,
+                        help='最大使用预训练数据条数 (default: 100000)')
+    parser.add_argument('--pretrain-lr', type=float, default=0.0001,
+                        help='预训练学习率 (default: 0.0001)')
+
     # 路径
     parser.add_argument('--model-dir', type=str, default='models',
                         help='模型保存目录 (default: models)')
+
     
     # 控制
     parser.add_argument('--resume', action='store_true',
@@ -116,17 +130,31 @@ def main():
         print("测试模式: 生成少量数据验证流程")
         print("="*60)
         
-        from self_play import generate_self_play_data
-        
-        print(f"\nGenerating 5 test games with {args.sims} simulations...")
-        game_data, stats = generate_self_play_data(
-            net=net,
-            device=device,
-            num_games=5,
-            simulations=args.sims,
-            max_moves=50,  # 限制步数加快测试
-            verbose=True
-        )
+        # 优先使用并行 self-play（--workers=0 禁用）
+        if args.workers > 0:
+            from self_play_parallel import generate_parallel_games
+            print(f"\nGenerating 5 test games with {args.sims} simulations "
+                  f"using {args.workers} workers...")
+            game_data, stats = generate_parallel_games(
+                n_games=5,
+                net=net,
+                device=device,
+                n_workers=args.workers,
+                simulations=args.sims,
+                max_moves=50,
+                verbose=True
+            )
+        else:
+            from self_play import generate_self_play_data
+            print(f"\nGenerating 5 test games with {args.sims} simulations (serial)...")
+            game_data, stats = generate_self_play_data(
+                net=net,
+                device=device,
+                num_games=5,
+                simulations=args.sims,
+                max_moves=50,
+                verbose=True
+            )
         
         print(f"\n测试结果:")
         print(f"  生成样本数: {len(game_data)}")
@@ -142,6 +170,94 @@ def main():
         print("\n测试完成!")
         return
     
+    # 预训练阶段
+    if args.pretrain:
+        print("\n" + "="*60)
+        print("预训练阶段: 监督学习")
+        print("="*60)
+
+        from pretrain_data import (
+            load_polgar_puzzles,
+            generate_training_samples,
+            ensure_puzzle_data,
+            print_statistics,
+        )
+
+        # 确保数据可用
+        data_path = args.pretrain_data
+        if not args.pretrain_data.startswith('http://') and not args.pretrain_data.startswith('https://'):
+            if not os.path.exists(args.pretrain_data):
+                print(f"[pretrain] Data not found at {args.pretrain_data}, attempting auto-download...")
+                if not ensure_puzzle_data():
+                    print("[pretrain] ERROR: Could not obtain pretrain data. Exiting.")
+                    return
+                data_path = "data/polgar_puzzles.json"
+
+        # 加载习题数据
+        print(f"\n[pretrain] Loading puzzles from: {data_path}")
+        try:
+            puzzles = load_polgar_puzzles(data_path, max_puzzles=args.pretrain_games)
+            print(f"[pretrain] Loaded {len(puzzles)} puzzles")
+        except Exception as e:
+            print(f"[pretrain] ERROR loading puzzles: {e}")
+            print("[pretrain] Falling back to auto-download...")
+            if ensure_puzzle_data():
+                puzzles = load_polgar_puzzles("data/polgar_puzzles.json", max_puzzles=args.pretrain_games)
+                print(f"[pretrain] Loaded {len(puzzles)} puzzles from fallback")
+            else:
+                print("[pretrain] ERROR: No data available. Exiting.")
+                return
+
+        if not puzzles:
+            print("[pretrain] ERROR: No puzzles loaded. Exiting.")
+            return
+
+        # 生成训练样本 (用当前网络推理 policy 分布)
+        print(f"\n[pretrain] Generating training samples with current network...")
+        try:
+            supervised_data = generate_training_samples(
+                puzzle_samples=puzzles,
+                net=net,
+                device=device,
+                batch_size=args.batch_size,
+                mirror_augment=True,
+            )
+            print(f"[pretrain] Generated {len(supervised_data)} training samples")
+            print_statistics(supervised_data)
+        except Exception as e:
+            print(f"[pretrain] ERROR generating samples: {e}")
+            import traceback
+            traceback.print_exc()
+            return
+
+        if not supervised_data:
+            print("[pretrain] ERROR: No training samples generated. Exiting.")
+            return
+
+        # 执行预训练
+        pretrain_trainer = Trainer(net, device, lr=args.lr, batch_size=args.batch_size, model_dir=args.model_dir)
+        print(f"\n[pretrain] Starting {args.pretrain_epochs} epochs with LR={args.pretrain_lr}...")
+        try:
+            pretrain_trainer.pretrain_from_supervised_data(
+                supervised_data=supervised_data,
+                epochs=args.pretrain_epochs,
+                lr=args.pretrain_lr,
+                verbose=True,
+            )
+        except Exception as e:
+            print(f"[pretrain] ERROR during pretrain: {e}")
+            import traceback
+            traceback.print_exc()
+            return
+
+        # 保存预训练后的模型
+        pretrain_path = os.path.join(args.model_dir, "model_pretrain.pt")
+        pretrain_trainer.save_model(pretrain_path)
+        print(f"[pretrain] Saved pretrain model to: {pretrain_path}")
+        print("="*60)
+        print("预训练完成! 接下来进入自对弈训练...")
+        print("="*60 + "\n")
+
     # 开始训练
     print("\n开始训练...")
     print("按 Ctrl+C 可以中断训练，训练进度会保存在 checkpoints 中")
@@ -159,7 +275,8 @@ def main():
             batch_size=args.batch_size,
             model_dir=args.model_dir,
             checkpoint_every=args.checkpoint_every,
-            verbose=args.verbose
+            verbose=args.verbose,
+            n_workers=args.workers
         )
         
         print("\n" + "="*60)

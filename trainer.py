@@ -17,6 +17,7 @@ from typing import List, Dict, Tuple, Optional
 
 from network_pytorch import ChessNet, NUM_MOVES
 from self_play import generate_self_play_data
+from self_play_parallel import generate_parallel_games
 
 
 class ChessDataset(Dataset):
@@ -111,7 +112,7 @@ class Trainer:
         
         self.optimizer.step()
         
-        return float(total_loss), float(policy_loss), float(value_loss)
+        return total_loss.detach().item(), policy_loss.detach().item(), value_loss.detach().item()
     
     def train_epoch(self, game_data: List[Dict]) -> Tuple[float, float, float]:
         """
@@ -146,6 +147,89 @@ class Trainer:
         
         return avg_loss, avg_policy_loss, avg_value_loss
     
+    def pretrain_from_supervised_data(
+        self,
+        supervised_data: List[Dict],
+        epochs: int = 5,
+        lr: Optional[float] = None,
+        verbose: bool = True
+    ) -> Tuple[float, float, float]:
+        """
+        监督学习预训练
+
+        与自对弈训练不同，这里直接用专家着法作为 policy 目标，
+        而不是 MCTS 搜索结果。
+
+        监督数据格式 (与 generate_training_samples 输出相同):
+            {
+                'state': np.ndarray,  # [18, 8, 8]
+                'policy': np.ndarray,  # [num_moves] 专家着法的 one-hot
+                'value': float,       # +1.0/-1.0/0.0
+            }
+
+        Args:
+            supervised_data: 监督学习样本列表
+            epochs: 预训练轮数
+            lr: 学习率 (None = 使用当前 lr)
+            verbose: 是否打印详细信息
+
+        Returns:
+            (final_loss, final_policy_loss, final_value_loss)
+        """
+        if not supervised_data:
+            if verbose:
+                print("[pretrain] No supervised data provided, skipping pretrain")
+            return 0.0, 0.0, 0.0
+
+        # 临时提高学习率 (如果指定)
+        original_lr = None
+        if lr is not None:
+            original_lr = self.optimizer.param_groups[0]['lr']
+            for param_group in self.optimizer.param_groups:
+                param_group['lr'] = lr
+
+        if verbose:
+            print(f"\n[pretrain] Starting supervised pretraining")
+            print(f"  Samples: {len(supervised_data)}")
+            print(f"  Epochs: {epochs}")
+            print(f"  Batch size: {self.batch_size}")
+            print(f"  LR: {lr if lr is not None else self.lr}")
+
+        best_loss = float('inf')
+        final_loss = 0.0
+        final_policy_loss = 0.0
+        final_value_loss = 0.0
+
+        for epoch in range(1, epochs + 1):
+            epoch_start = time.time()
+
+            avg_loss, policy_loss, value_loss = self.train_epoch(supervised_data)
+
+            epoch_time = time.time() - epoch_start
+
+            if verbose:
+                print(f"  Epoch {epoch}/{epochs}: "
+                      f"loss={avg_loss:.4f} "
+                      f"(policy={policy_loss:.4f}, value={value_loss:.4f}) "
+                      f"[{epoch_time:.1f}s]")
+
+            final_loss = avg_loss
+            final_policy_loss = policy_loss
+            final_value_loss = value_loss
+
+            if avg_loss < best_loss:
+                best_loss = avg_loss
+
+        # 恢复学习率
+        if original_lr is not None:
+            for param_group in self.optimizer.param_groups:
+                param_group['lr'] = original_lr
+
+        if verbose:
+            print(f"[pretrain] Completed. Best loss: {best_loss:.4f}")
+
+        return final_loss, final_policy_loss, final_value_loss
+
     def save_model(self, path: str):
         """保存模型"""
         torch.save({
@@ -175,7 +259,8 @@ def train(
     batch_size: int = 256,
     model_dir: str = "models",
     checkpoint_every: int = 10,
-    verbose: bool = True
+    verbose: bool = True,
+    n_workers: int = 8
 ) -> ChessNet:
     """
     主训练循环
@@ -208,16 +293,28 @@ def train(
         
         # 1. 自对弈生成数据
         if verbose:
-            print(f"\n[1/3] Self-play ({games_per_iteration} games, {simulations_per_move} sims/move)...")
-            
-        game_data, stats = generate_self_play_data(
-            net=net,
-            device=device,
-            num_games=games_per_iteration,
-            simulations=simulations_per_move,
-            max_moves=max_moves_per_game,
-            verbose=verbose
-        )
+            worker_desc = f"{n_workers} workers" if n_workers > 0 else "serial"
+            print(f"\n[1/3] Self-play ({games_per_iteration} games, {simulations_per_move} sims/move, {worker_desc})...")
+
+        if n_workers > 0:
+            game_data, stats = generate_parallel_games(
+                n_games=games_per_iteration,
+                net=net,
+                device=device,
+                n_workers=n_workers,
+                simulations=simulations_per_move,
+                max_moves=max_moves_per_game,
+                verbose=verbose
+            )
+        else:
+            game_data, stats = generate_self_play_data(
+                net=net,
+                device=device,
+                num_games=games_per_iteration,
+                simulations=simulations_per_move,
+                max_moves=max_moves_per_game,
+                verbose=verbose
+            )
         
         if verbose:
             print(f"  Games: {stats['total_games']}, "

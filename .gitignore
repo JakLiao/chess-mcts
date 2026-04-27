@@ -1,2 +1,16 @@
 venv/
 __pycache__/
+
+# 模型文件（不需要版本控制）
+*.pt
+
+# 预训练数据
+data/
+!data/.gitkeep
+
+# 训练输出日志
+*.log
+
+# 临时文件
+*.pyc
+*.pyo

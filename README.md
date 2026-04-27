@@ -52,7 +52,7 @@ python main_train.py --test
 ### 3. 开始训练
 
 ```bash
-# 默认参数 (100 迭代, 100 局/迭代, 200 MCTS 模拟)
+# 默认参数 (100 迭代, 100 局/迭代, 200 MCTS 模拟, 8 workers)
 python main_train.py
 
 # 自定义参数
@@ -60,6 +60,9 @@ python main_train.py --iterations 200 --games 50 --sims 100 --batch-size 128
 
 # 从检查点恢复
 python main_train.py --resume
+
+# 禁用并行 self-play（串行）
+python main_train.py --workers 0
 ```
 
 ### 4. 查看模型
@@ -81,8 +84,67 @@ ls -la models/
 | `--max-moves` | 400 | 每局最大步数 |
 | `--batch-size` | 256 | 训练批量大小 |
 | `--lr` | 0.001 | 学习率 |
+| `--workers` | 8 | 并行 self-play worker 数量（0=禁用） |
 | `--blocks` | 8 | 残差块数量 |
 | `--channels` | 128 | 通道数 |
+| `--pretrain` | False | 是否启用预训练 |
+| `--pretrain-data` | data/polgar_puzzles.json | 预训练数据路径/URL |
+| `--pretrain-epochs` | 5 | 预训练轮数 |
+| `--pretrain-games` | 100000 | 最大使用预训练数据条数 |
+| `--pretrain-lr` | 0.0001 | 预训练学习率 |
+
+## 预训练 (监督学习)
+
+在自对弈训练之前，先用专家对局数据进行监督学习预训练，可以加速收敛。
+
+### 支持的数据源
+
+| 数据源 | 规模 | 说明 |
+|--------|------|------|
+| Polgar 4462 杀王习题集 | 4,462 题 | 自动下载（JSON） |
+| Lichess Puzzle DB | 588 万题 | 需手动下载 CSV.zst |
+| Syzygy Tablebase | ~500MB | 需本地残局库文件 |
+
+### 使用方法
+
+```bash
+# 使用 Polgar 杀王习题集预训练（自动下载）
+python main_train.py --pretrain --pretrain-epochs 5
+
+# 使用本地数据文件
+python main_train.py --pretrain --pretrain-data data/my_puzzles.json --pretrain-epochs 3
+
+# 控制数据量（用于快速测试）
+python main_train.py --pretrain --pretrain-games 1000 --pretrain-epochs 1
+
+# 跳过预训练，直接自对弈训练
+python main_train.py
+```
+
+### 预训练流程
+
+```
+1. 加载专家习题数据（FEN + 专家着法）
+2. 用当前网络推理每个局面 → 得到 prior policy
+3. policy 目标 = 专家着法的 one-hot 分布
+4. value 目标 = +1.0（解题成功）
+5. 执行监督学习训练（低学习率）
+6. 保存预训练模型 → model_pretrain.pt
+7. 继续自对弈 MCTS 训练
+```
+
+### 数据文件格式
+
+训练数据格式与自对弈数据格式一致（`pretrain_data.py` 输出）：
+
+```python
+{
+    'state': np.ndarray,  # [18, 8, 8] 斯坦利表示法
+    'policy': np.ndarray,  # [NUM_MOVES] 专家着法 one-hot
+    'value': float,       # +1.0 (解题成功)
+}
+```
+
 
 ## AlphaZero 架构
 
