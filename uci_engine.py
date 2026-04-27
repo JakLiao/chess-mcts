@@ -413,12 +413,25 @@ class UCIEngine:
         pv_str = ' '.join(uci_moves) if uci_moves else ''
 
         # WDL: Win/Draw/Loss 概率 (UCI 协议，整数，千分比)
-        # eval_score 是 MCTS value head 输出 (0~1)，0.5=均势
-        # 估算胜率，然后从 1000 中分配赢/平/负
-        win_prob = max(0.0, min(1.0, eval_score))
-        win = int(win_prob * 1000)
-        loss = int((1.0 - win_prob) * 1000)
-        draw = max(0, 1000 - win - loss)
+        # eval_score 是 MCTS value head 输出 (白方视角, -1~1)
+        # -1 = 黑必胜, 0 = 均势, +1 = 白必胜
+        #
+        # 策略（三个独立 sigmoid 曲线）：
+        #   win_prob  = sigmoid(eval, slope=4)  — 白优时高
+        #   loss_prob = sigmoid(-eval, slope=4) — 黑优时高
+        #   draw_prob = (1 - max(win,loss))     — 均势时高（max=0.5时draw=0.5）
+        #
+        # eval=0 时：win=loss=0.5, draw=0.5 → 归一化后 win≈333 draw≈333 loss≈333
+        # eval=±1 时：win 或 loss 接近 1，draw 接近 0
+        slope = 4.0
+        win_prob = 1.0 / (1.0 + math.exp(-slope * eval_score))
+        loss_prob = 1.0 / (1.0 + math.exp(-slope * (-eval_score)))
+        draw_prob = 1.0 - max(win_prob, loss_prob)
+        # 归一化到千分比
+        total = win_prob + draw_prob + loss_prob
+        win = int(win_prob / total * 1000)
+        draw = int(draw_prob / total * 1000)
+        loss = 1000 - win - draw
 
         line = (f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                  f"nps {int(nps)} multipv {multipv_idx} "
@@ -495,7 +508,12 @@ class UCIEngine:
                 for rank, (move, _) in enumerate(probs[:self.multipv], 1):
                     pv = self._build_pv(self.mcts.root, move)
                     child = self.mcts.root.children[move]
-                    eval_score = child.value if child else 0.0
+                    # child.value is stored from the perspective of the player who made the move
+                    # to reach this child node. Since root = side to move at search start,
+                    # root's children = opponent to move. UCI WDL expects white's perspective,
+                    # so we must negate child.value to convert from opponent's POV.
+                    raw_value = child.value if child else 0.0
+                    eval_score = -raw_value
                     self._send_info(depth, seldepth, nodes, nps, pv,
                                    multipv_idx=rank, eval_score=eval_score)
 
