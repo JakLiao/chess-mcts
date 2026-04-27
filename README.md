@@ -79,7 +79,7 @@ score = Q(s,a) + U(s,a)
 | `chess_types.py` | 棋盘类型定义（Piece/BoardState/Move）、FEN 解析、着法生成 |
 | `game_state.py` | 游戏状态封装（终局判定、重复检测、镜像翻转）、`GameState` 类 |
 | `move_encoding.py` | 着法 ↔ 索引双向映射（支持升变、吃过路兵、王车易位） |
-| `network_pytorch.py` | PyTorch ResNet 网络（实际用于训练） |
+| `network_pytorch.py` | PyTorch ResNet 网络（训练 + UCI 引擎推理用） |
 | `network.py` | 简化 NumPy 全连接网络（仅用于 `main.py` 推理演示） |
 | `mcts.py` | 蒙特卡洛树搜索（PUCT 选点、批量推理） |
 | `self_play.py` | 自对弈数据生成（单进程版，`SelfPlayGame` 类） |
@@ -88,6 +88,8 @@ score = Q(s,a) + U(s,a)
 | `pretrain_data.py` | 预训练数据加载（Polgar 习题集、Lichess、残局库） |
 | `main.py` | 推理入口（给定 FEN，用 MCTS 搜索最佳着法） |
 | `main_train.py` | 训练主入口（整合自对弈 + 训练 + 检查点保存） |
+| `uci_engine.py` | UCI 引擎接口（支持 python-chess 兼容 GUI，如 Nibbler） |
+| `uci_server.py` | UCI 远程桥接服务器（HTTP/WebSocket，供 iOS 等远程客户端连接） |
 
 ## 训练参数
 
@@ -123,7 +125,7 @@ chess-mcts-prototype/
 ├── chess_types.py          # 棋盘类型、着法、FEN 解析
 ├── game_state.py           # 游戏状态（终局、镜像翻转）
 ├── move_encoding.py        # 着法编码（2048 维）
-├── network_pytorch.py      # PyTorch ResNet（训练用）
+├── network_pytorch.py      # PyTorch ResNet（训练 + UCI 推理）
 ├── network.py              # NumPy 简化网络（推理演示用）
 ├── mcts.py                 # MCTS / PUCT 搜索
 ├── self_play.py            # 自对弈数据生成（串行）
@@ -132,6 +134,8 @@ chess-mcts-prototype/
 ├── pretrain_data.py        # 预训练数据加载
 ├── main.py                 # 推理入口（MCTS 搜索）
 ├── main_train.py           # 训练主入口
+├── uci_engine.py           # UCI 引擎接口（stdio/TCP 服务器模式）
+├── uci_server.py           # UCI HTTP/WebSocket 远程桥接服务器
 ├── requirements.txt         # Python 依赖
 ├── models/                 # 模型权重（.pt 文件）
 │   ├── model_best.pt       # 最佳模型（loss 最低）
@@ -190,6 +194,107 @@ ls -la models/
 # model_latest.pt - 最新模型
 # model_iter_*.pt - 每轮检查点
 ```
+
+## UCI 引擎（与 Nibbler 等 GUI 配合）
+
+ChessMCTS 支持标准 UCI 协议，可以与任何 UCI 兼容的国际象棋 GUI 配合使用（如 Nibbler、Cute Chess、Scid 等）。
+
+### 启动引擎（stdio 模式）
+
+```bash
+# 基本用法
+python3 uci_engine.py --model models/model_latest.pt
+
+# 自定义模拟次数
+python3 uci_engine.py --model models/model_latest.pt --sims 400
+
+# 指定设备
+python3 uci_engine.py --model models/model_latest.pt --device cpu
+```
+
+### 启动引擎（TCP 服务器模式）
+
+```bash
+# 监听 9876 端口
+python3 uci_engine.py --model models/model_latest.pt --server --port 9876
+
+# 监听所有网卡（供远程连接）
+python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
+```
+
+### 启动远程桥接服务器（HTTP/WebSocket）
+
+```bash
+# 服务器自动启动引擎子进程，提供 HTTP API 和 WebSocket 接口
+python3 uci_server.py --model models/model_latest.pt --port 8080
+
+# 自定义 MCTS 模拟次数
+python3 uci_server.py --model models/model_latest.pt --engine-sims 400 --port 8080
+```
+
+服务启动后可访问 `http://localhost:8080/` 查看 API 文档。
+
+### UCI 命令示例
+
+```bash
+# 测试 UCI 协议
+echo -e "uci\nisready\nposition startpos moves e2e4\ngo depth 5\nquit" \
+  | python3 uci_engine.py --model models/model_latest.pt
+```
+
+在 UCI GUI 中支持的命令：
+- `uci` / `isready` / `ucinewgame`
+- `position fen <fen>` / `position startpos moves e2e4 e7e5 ...`
+- `go depth <n>` / `go movetime <ms>` / `go infinite`
+- `stop`（停止当前搜索）
+- `setoption name MultiPV value 3`（多路搜索）
+- `setoption name Threads value 1`
+- `quit`
+
+### Nibbler 连接方式
+
+**本地连接（推荐）**：
+1. 确保 Mac/PC 与 iOS 设备在同一局域网
+2. 在 Mac/PC 上启动引擎：
+   ```bash
+   python3 uci_engine.py --model models/model_latest.pt --server --port 9876
+   ```
+3. 在 Nibbler 中：Settings → Engines → Add Engine → TCP 引擎
+   - 地址：`<Mac的IP地址>:9876`
+   - 名称：`ChessMCTS`
+
+**远程连接（SSH 隧道）**：
+1. 在 Mac/PC 上启动引擎（localhost）：
+   ```bash
+   python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 127.0.0.1
+   ```
+2. 在 iOS 设备上建立 SSH 隧道：
+   ```bash
+   ssh -L 9876:localhost:9876 user@<Mac的IP地址>
+   ```
+3. 在 Nibbler 中连接 `localhost:9876`
+
+**HTTP 远程桥接**：
+1. 启动桥接服务器：
+   ```bash
+   python3 uci_server.py --model models/model_latest.pt --port 8080 --host 0.0.0.0
+   ```
+2. 通过 WebSocket 连接 `ws://<服务器IP>:8080/ws`
+
+### main.py 推理模式
+
+```bash
+# 使用 PyTorch 模型（推荐）
+python3 main.py --model models/model_latest.pt --sims 400
+
+# 使用 NumPy 网络（默认）
+python3 main.py --sims 100
+
+# 特定局面
+python3 main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+```
+
+---
 
 ## 与 lc0 的差距
 
