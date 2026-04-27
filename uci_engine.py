@@ -25,6 +25,7 @@ import threading
 import socket
 import select
 import math
+import traceback
 import numpy as np
 import torch
 from typing import Optional, List, Tuple, Dict
@@ -293,6 +294,22 @@ class UCIEngine:
         self._search_result: Optional[Tuple[Move, float, List[Tuple[Move, float]]]] = None
         self._search_done = threading.Event()
         self._stop_flag = False
+        self._sock = None  # TCP socket for sending responses in server mode
+
+    def set_socket(self, sock):
+        """Set the TCP socket for sending UCI responses in server mode."""
+        self._sock = sock
+
+    def _output(self, line: str):
+        """Send a line to the socket if available, otherwise stdout."""
+        if self._sock:
+            try:
+                self._sock.sendall((line + '\n').encode('utf-8'))
+            except Exception:
+                pass
+        else:
+            print(line, file=sys.stdout)
+            sys.stdout.flush()
 
     # ------------------------------------------------------------------
     # UCI Protocol Handlers
@@ -398,10 +415,10 @@ class UCIEngine:
         # cp score 或 mate score
         # 评估值从黑方视角转换为 centipawn: cp = int(eval * 100)
         # 简单处理，直接用原始值
-        print(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
-              f"nps {int(nps)} multipv {multipv_idx} "
-              f"score cp {int(eval_score * 100)} pv {pv_str}", file=sys.stdout)
-        sys.stdout.flush()
+        line = (f"info depth {depth} seldepth {seldepth} nodes {nodes} "
+                 f"nps {int(nps)} multipv {multipv_idx} "
+                 f"score cp {int(eval_score * 100)} pv {pv_str}")
+        self._output(line)
 
     def _build_pv(self, node: MCTSNode, move: Move) -> List[Move]:
         """从根节点沿着一路着法构建 PV"""
@@ -485,7 +502,7 @@ class UCIEngine:
                 max_depth=max_depth,
                 max_time_ms=max_time_ms,
                 multipv=self.multipv,
-                callback=callback if not infinite else None
+                callback=callback  # Always enable - outputs info lines during search
             )
             self._search_result = result
             self._search_done.set()
@@ -502,6 +519,14 @@ class UCIEngine:
     def on_stop(self):
         self._stop_flag = True
         self.mcts.stop()
+        # Wait for search thread to finish
+        if self._search_thread and self._search_thread.is_alive():
+            self._search_thread.join(timeout=5000)
+        # Send bestmove if available
+        if self._search_result:
+            best_move, _, _ = self._search_result
+            uci = self._format_uci_move(best_move)
+            self._output(f"bestmove {uci}")
 
     def on_ponderhit(self):
         # 收到 ponderhit 表示对方走了我们正在ponder的着法，停止思考
@@ -588,24 +613,33 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
     sys.stderr.flush()
 
     while True:
+        # Outer loop: protect accept() from killing the server
         try:
             server.settimeout(1.0)
             try:
                 conn, addr = server.accept()
             except socket.timeout:
                 continue
-        except Exception as e:
-            print(f"Accept error: {e}", file=sys.stderr)
+        except Exception:
+            print("[conn] ERROR in accept loop:", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
             continue
 
-        print(f"Connection from {addr}", file=sys.stderr)
+        print(f"[conn] New connection from {addr}", file=sys.stderr)
         sys.stderr.flush()
 
         # 用 socket 替代 stdin/stdout
         def recv_line(sock):
             buf = b''
             while True:
-                ch = sock.recv(1)
+                try:
+                    ch = sock.recv(1)
+                except Exception:
+                    print("[recv] ERROR in sock.recv:", file=sys.stderr)
+                    traceback.print_exc(file=sys.stderr)
+                    sys.stderr.flush()
+                    return None
                 if not ch:
                     return None
                 if ch == b'\n':
@@ -613,54 +647,93 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                 buf += ch
             return buf.decode('utf-8', errors='replace')
 
-        def send(sock, data: str):
-            sock.sendall((data + '\n').encode('utf-8'))
+        def send_data(sock, data: str):
+            try:
+                sock.sendall((data + '\n').encode('utf-8'))
+                print(f"[send] {data}", file=sys.stderr)
+                sys.stderr.flush()
+            except Exception:
+                print(f"[send] ERROR sending {data!r}:", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                raise
 
         # 每行一个 UCI 命令
         def handle_client(sock):
-            while True:
-                line = recv_line(sock)
-                if line is None:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
+            """Handle a single client connection. All exceptions are caught and logged."""
+            client_addr = addr  # capture for nested function
+            engine.set_socket(sock)  # enable engine._output() to send to this socket
+            try:
+                while True:
+                    line = recv_line(sock)
+                    if line is None:
+                        print(f"[conn] Client {client_addr} disconnected (recv returned None)", file=sys.stderr)
+                        sys.stderr.flush()
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
 
-                tokens = line.split()
-                cmd = tokens[0]
+                    print(f"[recv] {line}", file=sys.stderr)
+                    sys.stderr.flush()
 
-                # 所有 UCI 命令通过 socket 转发
-                # 拦截 setoption / position / go / stop / quit
-                if cmd == 'uci':
-                    engine.on_uci()
-                elif cmd == 'isready':
-                    engine.on_isready()
-                elif cmd == 'setoption':
-                    engine.on_setoption(tokens[1:])
-                elif cmd == 'position':
-                    if 'moves' in tokens:
-                        fen_end = tokens.index('moves')
-                        engine.on_position(tokens[1:fen_end] + ['moves'] + tokens[fen_end + 1:])
-                    else:
-                        engine.on_position(tokens[1:])
-                elif cmd == 'go':
-                    engine.on_go(tokens[1:])
-                elif cmd == 'stop':
-                    engine.on_stop()
-                    if engine._search_done.is_set() and engine._search_result:
-                        best_move, _, _ = engine._search_result
-                        uci = engine._format_uci_move(best_move)
-                        send(sock, f"bestmove {uci}")
-                elif cmd == 'quit':
-                    engine.on_quit()
-                elif cmd == 'ucinewgame':
-                    engine.mcts.root = None
-                else:
-                    send(sock, f"info string Unknown: {cmd}")
+                    tokens = line.split()
+                    cmd = tokens[0]
+
+                    try:
+                        # 所有 UCI 命令通过 socket 转发
+                        # 拦截 setoption / position / go / stop / quit
+                        if cmd == 'uci':
+                            # 直接通过 socket 发送，不要调用 on_uci()（它写 stdout）
+                            send_data(sock, "id name ChessMCTS")
+                            send_data(sock, "id author ChessMCTS")
+                            send_data(sock, "option name MultiPV type spin default 1 min 1 max 256")
+                            send_data(sock, "option name Threads type spin default 1 min 1 max 64")
+                            send_data(sock, "option name Ponder type check default false")
+                            send_data(sock, "uciok")
+                        elif cmd == 'isready':
+                            send_data(sock, "readyok")
+                        elif cmd == 'setoption':
+                            engine.on_setoption(tokens[1:])
+                        elif cmd == 'position':
+                            if 'moves' in tokens:
+                                fen_end = tokens.index('moves')
+                                engine.on_position(tokens[1:fen_end] + ['moves'] + tokens[fen_end + 1:])
+                            else:
+                                engine.on_position(tokens[1:])
+                        elif cmd == 'go':
+                            engine.on_go(tokens[1:])
+                        elif cmd == 'stop':
+                            engine.on_stop()  # sends bestmove via self._output() -> socket
+                        elif cmd == 'quit':
+                            # Stop search but DON'T exit the server process
+                            engine._stop_flag = True
+                            engine.mcts.stop()
+                            break  # Close this client connection, server stays alive
+                        elif cmd == 'ucinewgame':
+                            engine.mcts.root = None
+                        else:
+                            send_data(sock, f"info string Unknown: {cmd}")
+                    except Exception:
+                        print(f"[cmd] ERROR handling command {cmd!r}:", file=sys.stderr)
+                        traceback.print_exc(file=sys.stderr)
+                        sys.stderr.flush()
+            except Exception:
+                print(f"[conn] ERROR in handle_client for {client_addr}:", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+            finally:
+                engine.set_socket(None)  # clear socket reference
+                print(f"[conn] Client {addr} disconnected", file=sys.stderr)
+                sys.stderr.flush()
 
         handle_client(conn)
-        conn.close()
-        print(f"Client {addr} disconnected", file=sys.stderr)
+        try:
+            conn.close()
+        except Exception:
+            print(f"[conn] ERROR closing connection {addr}:", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
 
 
 # ============================================================================

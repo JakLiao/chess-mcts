@@ -1,6 +1,14 @@
 # build.ps1 - Compile uci_bridge.cs using .NET SDK or .NET Framework CSC
 # Run this in PowerShell (any version)
 # Usage: .\build.ps1
+#
+# NOTE: For Nibbler, consider using the pre-built Python bridge instead:
+#   D:\chess_bridge\tcp_bridge.exe  (compiled via PyInstaller)
+#   It avoids console buffering issues that can affect the C# version.
+#
+# To rebuild the Python bridge exe:
+#   pip install pyinstaller
+#   pyinstaller --onefile --console --name tcp_bridge tcp_bridge.py
 
 param(
     [string]$Output = "uci_bridge.exe"

@@ -1,6 +1,12 @@
 // uci_bridge.cs - UCI TCP Bridge for Windows Nibbler
+// Fixed version: uses binary stdout writes to avoid console buffering issues
+//
 // Bridges stdin/stdout UCI protocol to a remote TCP UCI engine.
 // Usage: uci_bridge.exe <remote_ip> <port>
+//
+// Key fix: Use raw binary writes to stdout (Console.OpenStandardOutput)
+// instead of Console.WriteLine, which can have buffering issues with
+// redirected pipes on Windows.
 using System;
 using System.IO;
 using System.Net.Sockets;
@@ -12,8 +18,8 @@ class UciBridge
 {
     private static TcpClient _client;
     private static NetworkStream _stream;
-    private static bool _quitReceived = false;
-    private static readonly object _consoleLock = new object();
+    private static volatile bool _quitReceived = false;
+    private static readonly object _errLock = new object();
 
     static int Main(string[] args)
     {
@@ -32,172 +38,185 @@ class UciBridge
             return 1;
         }
 
-        // Set UTF-8 encoding for stdin/stdout
-        Console.InputEncoding = Encoding.UTF8;
-        Console.OutputEncoding = Encoding.UTF8;
+        // Use binary stdout to avoid Console.WriteLine buffering issues
+        // with redirected pipes on Windows.
+        Stream binaryOut = Console.OpenStandardOutput();
+        Stream binaryIn = Console.OpenStandardInput();
 
         try
         {
-            Console.Error.WriteLine($"Connecting to {host}:{port}...");
+            Console.Error.WriteLine($"[bridge] Connecting to {host}:{port}...");
             _client = new TcpClient();
+            _client.NoDelay = true;  // Disable Nagle for low latency
             _client.Connect(host, port);
             _stream = _client.GetStream();
-            Console.Error.WriteLine("Connected.");
+            Console.Error.WriteLine("[bridge] Connected.");
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"Connection failed: {ex.Message}");
+            Console.Error.WriteLine($"[bridge] Connection failed: {ex.Message}");
             return 1;
         }
 
-        // Start two forwarding threads
-        var stdinToTcpCts = new CancellationTokenSource();
-        var tcpToStdoutCts = new CancellationTokenSource();
+        // Launch two forwarding threads
+        var stdinCts = new CancellationTokenSource();
+        var tcpCts = new CancellationTokenSource();
 
-        Task stdinTask = Task.Run(() => ForwardStdinToTcp(stdinToTcpCts.Token));
-        Task stdoutTask = Task.Run(() => ForwardTcpToStdout(tcpToStdoutCts.Token));
+        Task tcpToOutTask = Task.Run(() => TcpToStdout(binaryOut, tcpCts.Token));
+        Task stdinToTcpTask = Task.Run(() => StdinToTcp(binaryIn, stdinCts.Token));
 
-        // Wait for either forwarding to finish (usually tcp→stdout ends when engine closes)
+        // Wait for either to finish
         try
         {
-            Task.WaitAny(stdinTask, stdoutTask);
+            Task.WaitAny(tcpToOutTask, stdinToTcpTask);
         }
         catch (AggregateException) { }
 
         // Signal stop
-        stdinToTcpCts.Cancel();
-        tcpToStdoutCts.Cancel();
+        stdinCts.Cancel();
+        tcpCts.Cancel();
 
         // Ensure streams are closed
         try { _stream.Close(); } catch { }
         try { _client.Close(); } catch { }
+        try { binaryOut.Close(); } catch { }
+        try { binaryIn.Close(); } catch { }
 
         return 0;
     }
 
     /// <summary>
-    /// Reads from stdin (UCI commands from GUI) and forwards to TCP socket.
-    /// Also watches for "quit" command to trigger graceful shutdown.
+    /// Read UCI commands from binary stdin and forward to TCP socket.
+    /// Handles both \n and \r\n line endings.
     /// </summary>
-    private static void ForwardStdinToTcp(CancellationToken ct)
+    private static void StdinToTcp(Stream binaryIn, CancellationToken ct)
     {
-        var reader = Console.In;
-        var buffer = new char[4096];
-        var sb = new StringBuilder();
+        byte[] buf = new byte[4096];
+        var line = new StringBuilder();
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                // Use Read with timeout so we can check cancellation periodically
-                var task = reader.ReadAsync(buffer, 0, buffer.Length);
-                if (!task.Wait(TimeSpan.FromMilliseconds(500)) || ct.IsCancellationRequested)
+                // Poll stdin with timeout so we can check cancellation
+                var readTask = binaryIn.ReadAsync(buf, 0, buf.Length, ct);
+                if (!readTask.Wait(200) && !ct.IsCancellationRequested)
                     continue;
 
-                int charsRead = task.Result;
-                if (charsRead == 0)
-                    break; // EOF
+                if (ct.IsCancellationRequested)
+                    break;
 
-                for (int i = 0; i < charsRead; i++)
+                int n = readTask.Result;
+                if (n == 0)
+                    break;  // EOF
+
+                for (int i = 0; i < n; i++)
                 {
-                    char c = buffer[i];
-                    if (c == '\n' || c == '\r')
+                    byte b = buf[i];
+                    if (b == '\n')
                     {
-                        string line = sb.ToString().TrimEnd('\r', '\n');
-                        sb.Clear();
+                        string s = line.ToString();
+                        line.Clear();
 
-                        if (string.IsNullOrEmpty(line))
+                        if (string.IsNullOrEmpty(s))
                             continue;
 
-                        // Forward to TCP
-                        byte[] data = Encoding.UTF8.GetBytes(line + "\n");
+                        // Forward line to TCP
+                        byte[] data = Encoding.UTF8.GetBytes(s + "\n");
                         _stream.Write(data, 0, data.Length);
 
-                        // Check for quit
-                        if (line == "quit")
+                        if (s == "quit")
                         {
                             _quitReceived = true;
-                            // Give the engine a moment to process before we exit
-                            Thread.Sleep(200);
+                            Thread.Sleep(100);
                             return;
                         }
                     }
-                    else
+                    else if (b != '\r')
                     {
-                        sb.Append(c);
+                        line.Append((char)b);
                     }
                 }
             }
         }
+        catch (OperationCanceledException) { }
         catch (IOException) { }
-        catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
-            lock (_consoleLock)
+            lock (_errLock)
             {
-                Console.Error.WriteLine($"[stdin→tcp] Error: {ex.Message}");
+                Console.Error.WriteLine($"[bridge stdin→tcp] Error: {ex.Message}");
             }
         }
     }
 
     /// <summary>
-    /// Reads from TCP socket and writes to stdout (UCI responses to GUI).
+    /// Read from TCP socket and write lines to binary stdout.
+    /// Uses raw binary writes (bypassing Console.TextWriter) to avoid
+    /// buffering issues with Windows named pipes.
     /// </summary>
-    private static void ForwardTcpToStdout(CancellationToken ct)
+    private static void TcpToStdout(Stream binaryOut, CancellationToken ct)
     {
-        var buffer = new byte[8192];
-        var stringBuilder = new StringBuilder();
+        byte[] buf = new byte[8192];
+        var line = new StringBuilder();
+        var lineBytes = new byte[1024];  // Max line length
 
         try
         {
             while (!ct.IsCancellationRequested && _stream.CanRead)
             {
-                if (!_stream.DataAvailable && !ct.IsCancellationRequested)
+                // Check if data is available
+                if (!_stream.DataAvailable)
                 {
-                    Thread.Sleep(10);
+                    Thread.Sleep(5);
                     continue;
                 }
 
-                int bytesRead;
+                int n;
                 try
                 {
-                    bytesRead = _stream.Read(buffer, 0, buffer.Length);
+                    n = _stream.Read(buf, 0, buf.Length);
                 }
                 catch (IOException)
                 {
-                    break; // Connection closed
+                    break;  // Connection closed
                 }
 
-                if (bytesRead == 0)
-                    break; // Connection closed gracefully
+                if (n == 0)
+                    break;  // EOF
 
-                string text = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                stringBuilder.Append(text);
-
-                // Process complete lines
-                string content = stringBuilder.ToString();
-                int newlineIdx;
-                while ((newlineIdx = content.IndexOf('\n')) >= 0)
+                // Process each byte, accumulate into lines
+                for (int i = 0; i < n; i++)
                 {
-                    string line = content.Substring(0, newlineIdx).TrimEnd('\r');
-                    content = content.Substring(newlineIdx + 1);
-                    stringBuilder.Clear();
-                    stringBuilder.Append(content);
-
-                    if (!string.IsNullOrEmpty(line))
+                    byte b = buf[i];
+                    if (b == '\n')
                     {
-                        Console.WriteLine(line);
+                        // Emit the complete line to stdout as UTF-8 bytes + newline
+                        string lineStr = line.ToString();
+                        line.Clear();
+
+                        if (!string.IsNullOrEmpty(lineStr))
+                        {
+                            byte[] lineBytesOut = Encoding.UTF8.GetBytes(lineStr + "\n");
+                            binaryOut.Write(lineBytesOut, 0, lineBytesOut.Length);
+                            binaryOut.Flush();  // Critical: ensure immediate delivery to pipe
+                        }
+                    }
+                    else if (b != '\r')
+                    {
+                        if (line.Length < 1024)
+                            line.Append((char)b);
                     }
                 }
             }
         }
+        catch (OperationCanceledException) { }
         catch (IOException) { }
-        catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
-            lock (_consoleLock)
+            lock (_errLock)
             {
-                Console.Error.WriteLine($"[tcp→stdout] Error: {ex.Message}");
+                Console.Error.WriteLine($"[bridge tcp→stdout] Error: {ex.Message}");
             }
         }
     }
