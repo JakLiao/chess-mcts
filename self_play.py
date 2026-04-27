@@ -20,7 +20,8 @@ import random
 
 from chess_types import BoardState, STARTING_FEN, Move
 from game_state import GameState, mirror_board_state, mirror_move
-from network_pytorch import ChessNet, board_to_tensor
+from network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
+from move_encoding import move_to_index
 
 
 # MCTS 超参数
@@ -102,7 +103,7 @@ class BatchCollector:
             node.value_sum += values[i]
 
             for move in legal_moves:
-                move_idx = self._move_to_index(move)
+                move_idx = move_to_index(move)
                 prior = float(policy[i, move_idx]) if move_idx < len(policy[i]) else 0.0
 
                 new_state = node.state.make_move(move)
@@ -110,8 +111,7 @@ class BatchCollector:
                 node.children[move] = child
 
     def _move_to_index(self, move: Move) -> int:
-        from_sq, to_sq = move
-        return from_sq * 64 + to_sq
+        return move_to_index(move)
 
 
 class MCTSNode:
@@ -276,8 +276,7 @@ class SelfPlayMCTS:
         return [(m, float(p)) for m, p in zip(moves, probs)]
 
     def _move_to_index(self, move: Move) -> int:
-        from_sq, to_sq = move
-        return from_sq * 64 + to_sq
+        return move_to_index(move)
 
 
 class SelfPlayGame:
@@ -317,7 +316,7 @@ class SelfPlayGame:
 
             state_np = board_to_tensor(self.state.board).numpy()
 
-            policy = np.zeros(1792, dtype=np.float32)
+            policy = np.zeros(NUM_MOVES, dtype=np.float32)
             for move, prob in move_probs:
                 idx = self._move_to_index(move)
                 if idx < len(policy):
@@ -334,7 +333,7 @@ class SelfPlayGame:
                 mirror_state = mirror_board_state(self.state.board)
                 state_mirror_np = board_to_tensor(mirror_state).numpy()
 
-                mirror_policy = np.zeros(1792, dtype=np.float32)
+                mirror_policy = np.zeros(NUM_MOVES, dtype=np.float32)
                 for move, prob in move_probs:
                     m_move = mirror_move(move)
                     idx = self._move_to_index(m_move)
@@ -371,8 +370,7 @@ class SelfPlayGame:
         return game_data, game_result
 
     def _move_to_index(self, move: Move) -> int:
-        from_sq, to_sq = move
-        return from_sq * 64 + to_sq
+        return move_to_index(move)
 
 
 def generate_self_play_data(net: ChessNet, device: torch.device,

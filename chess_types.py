@@ -45,7 +45,9 @@ RANK_TO_ROW = {'1': 7, '2': 6, '3': 5, '4': 4, '5': 3, '6': 2, '7': 1, '8': 0}
 ROW_TO_RANK = {v: k for k, v in RANK_TO_ROW.items()}
 
 # 着法 (UCI 格式: e2e4)
-Move = Tuple[int, int]  # (from_square, to_square)
+# 对于升变着法，使用 (from_square, to_square, promotion_piece)
+# promotion_piece: None 表示无升变，整数表示升变类型 (2=KNIGHT, 3=BISHOP, 4=ROOK, 5=QUEEN)
+Move = Tuple[int, int, ...]  # (from_square, to_square) or (from_square, to_square, promotion_piece)
 
 # 棋盘状态
 class BoardState:
@@ -151,7 +153,12 @@ class BoardState:
     def make_move(self, move: Move) -> 'BoardState':
         """执行着法，返回新的棋盘状态"""
         new_state = self.copy()
-        from_sq, to_sq = move
+        
+        # 解析着法 (可能包含升变信息)
+        from_sq = move[0]
+        to_sq = move[1]
+        promotion = move[2] if len(move) > 2 else None
+        
         from_row, from_col = from_sq // 8, from_sq % 8
         to_row, to_col = to_sq // 8, to_sq % 8
         
@@ -186,11 +193,15 @@ class BoardState:
                 new_state.board[0][3] = Piece.B_ROOK
                 new_state.board[0][0] = Piece.EMPTY
                 
-        # 兵升变 (默认为后)
+        # 兵升变 (根据 promotion 参数或默认为后)
         if piece == Piece.W_PAWN and to_row == 0:
-            new_state.board[to_row][to_col] = Piece.W_QUEEN
+            promo_map = {Piece.W_KNIGHT: Piece.W_KNIGHT, Piece.W_BISHOP: Piece.W_BISHOP,
+                         Piece.W_ROOK: Piece.W_ROOK, Piece.W_QUEEN: Piece.W_QUEEN}
+            new_state.board[to_row][to_col] = promo_map.get(promotion, Piece.W_QUEEN)
         elif piece == Piece.B_PAWN and to_row == 7:
-            new_state.board[to_row][to_col] = Piece.B_QUEEN
+            promo_map = {Piece.B_KNIGHT: Piece.B_KNIGHT, Piece.B_BISHOP: Piece.B_BISHOP,
+                         Piece.B_ROOK: Piece.B_ROOK, Piece.B_QUEEN: Piece.B_QUEEN}
+            new_state.board[to_row][to_col] = promo_map.get(promotion, Piece.B_QUEEN)
             
         # 更新易位权利
         if piece == Piece.W_KING:
@@ -309,7 +320,8 @@ class BoardState:
         
     def is_legal_move(self, move: Move) -> bool:
         """检查着法是否合法"""
-        from_sq, to_sq = move
+        from_sq = move[0]
+        to_sq = move[1]
         from_row, from_col = from_sq // 8, from_sq % 8
         to_row, to_col = to_sq // 8, to_sq % 8
         
@@ -342,8 +354,16 @@ class BoardState:
             pseudo_moves = self._generate_pseudo_moves(from_sq, piece)
             
             for to_sq in pseudo_moves:
-                # 过滤不吃自己棋子的着法
-                to_row, to_col = to_sq // 8, to_sq % 8
+                # 解析着法 (_generate_pseudo_moves 返回 int 或元组)
+                if isinstance(to_sq, tuple):
+                    # 元组: (from_sq, to_sq, promo) 其中 promo 为正数=升变, -1=吃过路兵
+                    move = to_sq
+                else:
+                    # 普通着法: (from_sq, to_sq)
+                    move = (from_sq, to_sq)
+                
+                to_sq_val = move[1]
+                to_row, to_col = to_sq_val // 8, to_sq_val % 8
                 target = self.board[to_row][to_col]
                 if target != Piece.EMPTY and ((target <= 6) == (piece <= 6)):
                     continue
@@ -351,7 +371,7 @@ class BoardState:
                 # 特殊检查：不能把王送进被将军状态
                 if piece == Piece.W_KING or piece == Piece.B_KING:
                     # 模拟着法
-                    new_state = self.make_move((from_sq, to_sq))
+                    new_state = self.make_move(move)
                     if new_state.is_in_check(piece <= 6):
                         continue
                 else:
@@ -359,11 +379,11 @@ class BoardState:
                     # 先保存当前方的王位置 (make_move 会翻转 side_to_move)
                     is_white = piece <= 6
                     king_sq = self.get_king_square(is_white)
-                    new_state = self.make_move((from_sq, to_sq))
+                    new_state = self.make_move(move)
                     if king_sq >= 0 and new_state.is_square_attacked(king_sq, not is_white):
                         continue
                         
-                legal.append((from_sq, to_sq))
+                legal.append(move)
                 
         return legal
         
@@ -380,7 +400,17 @@ class BoardState:
             # 前进一格
             if 0 <= r + direction < 8:
                 if self.board[r + direction][c] == Piece.EMPTY:
-                    moves.append((r + direction) * 8 + c)
+                    to_sq = (r + direction) * 8 + c
+                    to_row = r + direction
+                    # 升变检测
+                    if to_row == 0 or to_row == 7:
+                        for promo in [Piece.W_QUEEN if is_white else Piece.B_QUEEN,
+                                       Piece.W_ROOK if is_white else Piece.B_ROOK,
+                                       Piece.W_BISHOP if is_white else Piece.B_BISHOP,
+                                       Piece.W_KNIGHT if is_white else Piece.B_KNIGHT]:
+                            moves.append((from_sq, to_sq, promo))
+                    else:
+                        moves.append(to_sq)
                     # 起始位置可以走两格
                     if r == start_row and self.board[r + 2 * direction][c] == Piece.EMPTY:
                         moves.append((r + 2 * direction) * 8 + c)
@@ -392,10 +422,22 @@ class BoardState:
                 if 0 <= nr < 8 and 0 <= nc < 8:
                     target = self.board[nr][nc]
                     if target != Piece.EMPTY and (target <= 6) != is_white:
-                        moves.append(nr * 8 + nc)
+                        to_sq = nr * 8 + nc
+                        # 升变检测
+                        if nr == 0 or nr == 7:
+                            # 兵走到最后一格，需要升变
+                            for promo in [Piece.W_QUEEN if is_white else Piece.B_QUEEN,
+                                           Piece.W_ROOK if is_white else Piece.B_ROOK,
+                                           Piece.W_BISHOP if is_white else Piece.B_BISHOP,
+                                           Piece.W_KNIGHT if is_white else Piece.B_KNIGHT]:
+                                moves.append((from_sq, to_sq, promo))
+                        else:
+                            moves.append(to_sq)
                     # 吃过路兵
                     if self.en_passant_square == nr * 8 + nc:
-                        moves.append(nr * 8 + nc)
+                        # 标记为吃过路兵: (from_sq, to_sq, -1)
+                        # -1 是 en passant 的 sentinel，与 promotion 的正值区分
+                        moves.append((from_sq, nr * 8 + nc, -1))
                         
         elif piece == Piece.W_KNIGHT or piece == Piece.B_KNIGHT:
             for dr, dc in [(-2,-1),(-2,1),(-1,-2),(-1,2),(1,-2),(1,2),(2,-1),(2,1)]:

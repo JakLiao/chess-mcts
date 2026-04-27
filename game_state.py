@@ -175,7 +175,10 @@ def mirror_board_state(state: BoardState) -> BoardState:
 
 def mirror_move(move: Move) -> Move:
     """镜像着法 (与 mirror_board_state 配套使用)"""
-    from_sq, to_sq = move
+    from_sq = move[0]
+    to_sq = move[1]
+    promotion = move[2] if len(move) > 2 else None
+    
     from_r, from_c = from_sq // 8, from_sq % 8
     to_r, to_c = to_sq // 8, to_sq % 8
     
@@ -183,6 +186,8 @@ def mirror_move(move: Move) -> Move:
     new_from_sq = (7 - from_r) * 8 + from_c
     new_to_sq = (7 - to_r) * 8 + to_c
     
+    if promotion is not None:
+        return (new_from_sq, new_to_sq, promotion)
     return (new_from_sq, new_to_sq)
 
 
