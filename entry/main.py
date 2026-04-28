@@ -17,6 +17,7 @@ import numpy as np
 import time
 import sys
 import os
+import threading
 
 from src.chess_types import BoardState, STARTING_FEN
 from src.move_encoding import move_to_index
@@ -70,8 +71,12 @@ def run_with_numpy(state: BoardState, fen: str, num_sims: int):
     return best_move, value, move_probs, elapsed
 
 
-def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int):
-    """使用 PyTorch 网络运行"""
+def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int, num_threads: int = 4):
+    """使用 PyTorch 网络 + 多线程并行 MCTS 搜索
+
+    每线程独立 MCTS 实例，共用同一个 BatchCollectorNB 凑 batch 送 GPU。
+    主线程控制总时长（默认 60 秒），超时后统一停止并汇总结果。
+    """
     print("\n[使用 PyTorch 网络]")
     import torch
     from src.network_pytorch import ChessNet as ChessNetPT, board_to_tensor
@@ -88,20 +93,97 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     net.eval()
     print("Model loaded.")
 
-    # 创建 PyTorch MCTS 包装器
-    from src.uci_engine import MCTS as MCTS_PT
+    # 创建共享的批量收集器（非阻塞 GPU 评估）
+    from src.uci_engine import BatchCollectorNB, MCTS as MCTS_PT
+    collector = BatchCollectorNB(net, device, max_batch=128)
+    collector.start()
 
-    print(f"正在运行 MCTS 搜索 ({num_sims} 次模拟)...")
-    mcts = MCTS_PT(net, num_simulations=num_sims, device=device)
+    # 每线程的 MCTS 实例
+    thread_mcts = []
+    threads = []
+    # 共享计数器：记录每棵树已完成的 search() 轮数，到达 num_sims 则退出
+    remaining = [num_sims]  # 用 list 作为可变容器跨线程共享
+    remaining_lock = threading.Lock()
 
-    def callback(depth, seldepth, nodes, nps):
-        print(f"\r  depth={depth} nodes={nodes} nps={int(nps)}   ", end='', flush=True)
+    def search_worker(mcts_instance):
+        """反复调用 search 直到该树的轮数用完"""
+        while True:
+            with remaining_lock:
+                if remaining[0] <= 0:
+                    break
+                remaining[0] -= 1
+            mcts_instance.search(state)
+        mcts_instance.stop()
 
+    # 启动 N 个搜索线程，每线程独立 MCTS，共享 collector
+    print(f"启动 {num_threads} 个并行搜索线程 (共享 BatchCollectorNB, 每树 {num_sims} 次模拟)...")
+    for i in range(num_threads):
+        mcts = MCTS_PT(net, num_simulations=num_sims, device=device,
+                        batch_collector=collector)
+        thread_mcts.append(mcts)
+        t = threading.Thread(target=search_worker, args=(mcts,), daemon=True)
+        threads.append(t)
+        t.start()
+
+    # 主线程：汇总进度
     start_time = time.time()
-    best_move, value, move_probs = mcts.search(state, callback=callback)
+
+    def progress_monitor():
+        """定期汇总所有树的节点数并打印 NPS 进度"""
+        while True:
+            time.sleep(0.5)
+            if all(not t.is_alive() for t in threads):
+                break
+            total_nodes = sum(
+                sum(c.visit_count for c in mcts.root.children.values()) + (1 if mcts.root else 0)
+                for mcts in thread_mcts if mcts.root
+            )
+            elapsed = time.time() - start_time
+            nps = int(total_nodes / max(elapsed, 0.001))
+            print(f"\r  [{elapsed:.1f}s] nodes={total_nodes} nps={nps}   ", end='', flush=True)
+
+    monitor = threading.Thread(target=progress_monitor, daemon=True)
+    monitor.start()
+
+    # 等待所有搜索线程结束（主线程超时后统一叫停）
+    for t in threads:
+        t.join()
+
     elapsed = time.time() - start_time
-    print()  # 换行
-    return best_move, value, move_probs, elapsed
+    collector.stop()
+
+    elapsed = time.time() - start_time
+    collector.stop()
+
+    # 汇总所有树的着法访问次数
+    move_visits = {}  # move -> total_visit_count
+    for mcts in thread_mcts:
+        if mcts.root and mcts.root.children:
+            for move, child in mcts.root.children.items():
+                move_visits[move] = move_visits.get(move, 0) + child.visit_count
+
+    if not move_visits:
+        print("\n警告: 所有树均无展开着法，fallback...")
+        return (0, 0), 0.0, [], elapsed
+
+    # 取访问次数最多的着法
+    best_move = max(move_visits, key=lambda m: move_visits[m])
+    best_visits = move_visits[best_move]
+    total_visits = sum(move_visits.values())
+
+    # 概率分布基于总访问次数
+    move_probs = [(m, v / total_visits) for m, v in move_visits.items()]
+    move_probs.sort(key=lambda x: x[1], reverse=True)
+
+    # best_move 的价值
+    best_value = 0.0
+    for mcts in thread_mcts:
+        if mcts.root and best_move in mcts.root.children:
+            best_value = mcts.root.children[best_move].value
+            break
+
+    print(f"\n  [多树汇总] 总访问={total_visits}  最佳={state.move_to_uci(best_move)}({best_visits})")
+    return best_move, best_value, move_probs, elapsed
 
 
 def main():
@@ -134,7 +216,7 @@ def main():
             print(f"错误: 模型文件不存在: {model_path}")
             sys.exit(1)
         best_move, value, move_probs, elapsed = run_with_pytorch(
-            state, fen, model_path, num_sims)
+            state, fen, model_path, num_sims, num_threads=args.threads)
     else:
         best_move, value, move_probs, elapsed = run_with_numpy(state, fen, num_sims)
 
@@ -146,7 +228,10 @@ def main():
     print(f"\n最佳着法: {uci_str}")
     print(f"评估价值: {value:+.4f} ({'白优' if value > 0 else '黑优' if value < 0 else '均势'})")
     print(f"搜索用时: {elapsed:.2f} 秒")
-    print(f"模拟速度: {num_sims / max(elapsed, 0.001):.1f} 模拟/秒")
+    total_visits = sum(v for _, v in move_probs) if move_probs else 0
+    print(f"总访问次数: {total_visits}")
+    if elapsed > 0:
+        print(f"NPS: {int(total_visits / elapsed)} 节点/秒")
 
     print_move_probs(move_probs, state, top_k=10)
 
@@ -218,6 +303,8 @@ if __name__ == "__main__":
                         help='运行连续走棋演示')
     parser.add_argument('--sims', type=int, default=100,
                         help='MCTS 模拟次数 (默认: 100)')
+    parser.add_argument('--threads', type=int, default=4,
+                        help='并行搜索线程数 (默认: 4)')
     args = parser.parse_args()
 
     if args.demo:

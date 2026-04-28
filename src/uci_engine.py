@@ -268,7 +268,7 @@ class MCTS:
 
     def _search_single(self, start_time, max_depth, max_time_ms, callback, depth_reached):
         sim = 0
-        while not self._stop_flag:
+        while not self._stop_flag and sim < self.num_simulations:
             sim += 1
             depth = self._run_simulation(self.root)
             depth_reached[0] = max(depth_reached[0], depth)
@@ -289,7 +289,7 @@ class MCTS:
         def worker():
             local_root = MCTSNode(self.root.state)
             sim = 0
-            while not self._stop_flag:
+            while not self._stop_flag and sim < self.num_simulations:
                 sim += 1
                 depth = self._run_simulation(local_root)
                 depth_reached[0] = max(depth_reached[0], depth)
