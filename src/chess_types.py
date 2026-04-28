@@ -1,8 +1,25 @@
 """
 类型定义和常量
 """
+import random
 from typing import List, Tuple, Optional
 from enum import IntEnum
+
+# =============================================================================
+# Zobrist 哈希表（固定 seed 保证可复现）
+# =============================================================================
+random.seed(42)
+
+# Zobrist 表：64格 × 13种棋子 (piece index 0-12)
+# ZOBRIST_PIECE[square][piece_value]
+ZOBRIST_PIECE = [[random.getrandbits(64) for _ in range(13)] for _ in range(64)]
+# 换边哈希
+ZOBRIST_SIDE = random.getrandbits(64)
+# 易位权限哈希（4个）：WK, WQ, BK, BQ
+ZOBRIST_CASTLING = [random.getrandbits(64) for _ in range(4)]
+# 吃过路兵列哈希（8列 a-h）
+ZOBRIST_EN_PASSANT = [random.getrandbits(64) for _ in range(8)]
+
 
 # 棋子编码 (斯坦利表示法使用 6 种棋子 × 2 方)
 class Piece(IntEnum):
@@ -59,7 +76,8 @@ class BoardState:
         self.en_passant_square = None  # 吃过路兵目标方格 (0-63 或 None)
         self.half_move_clock = 0  # 半移动局数 (50 步规则)
         self.full_move_number = 1
-        
+        self.zobrist_key: int = 0  # Zobrist 哈希值（初始0，由 recompute_zobrist 或 update_zobrist_on_move 维护）
+
     def copy(self) -> 'BoardState':
         s = BoardState()
         s.board = [row[:] for row in self.board]
@@ -68,6 +86,7 @@ class BoardState:
         s.en_passant_square = self.en_passant_square
         s.half_move_clock = self.half_move_clock
         s.full_move_number = self.full_move_number
+        s.zobrist_key = self.zobrist_key
         return s
     
     def set_from_fen(self, fen: str) -> bool:
@@ -121,11 +140,14 @@ class BoardState:
             # 解析全回合数
             if len(parts) > 5:
                 self.full_move_number = int(parts[5])
-                
+
+            # 计算初始 Zobrist 哈希
+            self.zobrist_key = self.recompute_zobrist()
+
             return True
         except Exception:
             return False
-            
+
     def _char_to_piece(self, ch: str) -> Piece:
         """将 FEN 字符转换为棋子编码"""
         char_map = {
@@ -231,11 +253,138 @@ class BoardState:
         else:
             new_state.half_move_clock += 1
             
-        # 换边
+        # 更新 Zobrist 哈希（增量计算）
+        # 保存旧值（make_move 会修改 new_state 的 en_passant 和 castling）
+        # 注意：piece 是在 board 修改前捕获的，需要传给 update_zobrist_on_move
+        old_en_passant = self.en_passant_square
+        old_castling = self.castling_rights[:]
+        from_sq = move[0]
+        to_sq = move[1]
+        promotion = move[2] if len(move) > 2 else None
+        new_state.update_zobrist_on_move(move, piece, captured, from_sq, to_sq, promotion,
+                                          old_en_passant, old_castling)
+
+        # 换边（必须在 update_zobrist_on_move 之后）
         new_state.side_to_move = not new_state.side_to_move
-        
+
         return new_state
-        
+
+    def recompute_zobrist(self) -> int:
+        """
+        从零开始重新计算当前局面的 Zobrist 哈希。
+        用于初始化（set_from_fen）和调试验证。
+        """
+        key = 0
+        for sq in range(64):
+            r, c = sq // 8, sq % 8
+            piece_val = int(self.board[r][c])
+            if piece_val != 0:
+                key ^= ZOBRIST_PIECE[sq][piece_val]
+        # 换边
+        if not self.side_to_move:
+            key ^= ZOBRIST_SIDE
+        # 易位权限
+        for i, has_right in enumerate(self.castling_rights):
+            if has_right:
+                key ^= ZOBRIST_CASTLING[i]
+        # 吃过路兵
+        if self.en_passant_square is not None:
+            col = self.en_passant_square % 8
+            key ^= ZOBRIST_EN_PASSANT[col]
+        return key
+
+    def update_zobrist_on_move(self, move: Move, piece_val: int, captured: int,
+                                from_sq: int, to_sq: int,
+                                promotion=None, old_en_passant=None, old_castling=None):
+        """
+        着法执行后增量更新 Zobrist 哈希（XOR 原理）。
+        piece_val 和 captured 都是在 board 修改前的值（在 make_move 中捕获）。
+        self 是 make_move 后的新状态（castling/en_passant 已更新）。
+        old_en_passant/old_castling 是移动前的旧值（用于 XOR 出旧哈希）。
+        调用时 side_to_move 尚未翻转。
+        """
+        from_row, from_col = from_sq // 8, from_sq % 8
+        to_row, to_col = to_sq // 8, to_sq % 8
+        is_white = piece_val <= 6
+
+        # 1. 移除原始位置棋子哈希
+        self.zobrist_key ^= ZOBRIST_PIECE[from_sq][piece_val]
+
+        # 2. 移除目标位置棋子哈希（如果有吃子）
+        # captured 是在 make_move 中 board 修改前捕获的值
+        if captured != 0:
+            self.zobrist_key ^= ZOBRIST_PIECE[to_sq][captured]
+
+        # 3. 添加新位置棋子哈希（可能是升变后棋子）
+        new_piece_val = piece_val
+        if promotion is not None and promotion != -1:
+            # 升变
+            if is_white:
+                promo_map = {2: Piece.W_KNIGHT, 3: Piece.W_BISHOP,
+                             4: Piece.W_ROOK, 5: Piece.W_QUEEN}
+            else:
+                promo_map = {2: Piece.B_KNIGHT, 3: Piece.B_BISHOP,
+                             4: Piece.B_ROOK, 5: Piece.B_QUEEN}
+            new_piece_val = promo_map.get(promotion, new_piece_val)
+        elif piece_val == Piece.W_PAWN and to_row == 0:
+            new_piece_val = Piece.W_QUEEN
+        elif piece_val == Piece.B_PAWN and to_row == 7:
+            new_piece_val = Piece.B_QUEEN
+        self.zobrist_key ^= ZOBRIST_PIECE[to_sq][new_piece_val]
+
+        # 4. 吃过路兵：移除被吃的对方兵
+        if piece_val in (Piece.W_PAWN, Piece.B_PAWN) and from_col != to_col and captured == Piece.EMPTY:
+            ep_sq = from_sq + (-8 if is_white else 8)
+            captured_pawn = Piece.B_PAWN if is_white else Piece.W_PAWN
+            self.zobrist_key ^= ZOBRIST_PIECE[ep_sq][captured_pawn]
+
+        # 5. 易位：移动车
+        if piece_val in (Piece.W_KING, Piece.B_KING) and abs(to_col - from_col) == 2:
+            rook_piece = Piece.W_ROOK if is_white else Piece.B_ROOK
+            if is_white:
+                if to_col == 6:  # 短易位
+                    self.zobrist_key ^= ZOBRIST_PIECE[63][rook_piece]
+                    self.zobrist_key ^= ZOBRIST_PIECE[61][rook_piece]
+                else:  # 长易位
+                    self.zobrist_key ^= ZOBRIST_PIECE[56][rook_piece]
+                    self.zobrist_key ^= ZOBRIST_PIECE[59][rook_piece]
+            else:
+                if to_col == 6:  # 短易位
+                    self.zobrist_key ^= ZOBRIST_PIECE[7][rook_piece]
+                    self.zobrist_key ^= ZOBRIST_PIECE[5][rook_piece]
+                else:  # 长易位
+                    self.zobrist_key ^= ZOBRIST_PIECE[0][rook_piece]
+                    self.zobrist_key ^= ZOBRIST_PIECE[3][rook_piece]
+
+        # 6. 更新易位权限哈希
+        # 取消（XOR 出）已经被移除的权限
+        if old_castling is not None:
+            for i in range(4):
+                if old_castling[i] and not self.castling_rights[i]:
+                    self.zobrist_key ^= ZOBRIST_CASTLING[i]
+
+        # 7. 更新吃过路兵列哈希
+        # XOR 出旧 EP 哈希
+        if old_en_passant is not None:
+            self.zobrist_key ^= ZOBRIST_EN_PASSANT[old_en_passant % 8]
+        # XOR 入新 EP 哈希（pawn 双步进情况）
+        if piece_val in (Piece.W_PAWN, Piece.B_PAWN):
+            if from_row == 6 and to_row == 4 and is_white:
+                new_ep = from_sq - 8
+                self.zobrist_key ^= ZOBRIST_EN_PASSANT[new_ep % 8]
+            elif from_row == 1 and to_row == 3 and not is_white:
+                new_ep = from_sq + 8
+                self.zobrist_key ^= ZOBRIST_EN_PASSANT[new_ep % 8]
+
+        # 8. 换边哈希（每步着法后换边，必 XOR）
+        self.zobrist_key ^= ZOBRIST_SIDE
+
+    def copy_with_zobrist(self) -> 'BoardState':
+        """深拷贝（包含 zobrist_key）"""
+        s = self.copy()
+        s.zobrist_key = self.zobrist_key
+        return s
+
     def get_king_square(self, is_white: bool) -> int:
         """获取王的方格编号"""
         king = Piece.W_KING if is_white else Piece.B_KING
