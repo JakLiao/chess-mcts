@@ -16,6 +16,9 @@ PUCT_C2 = 19652  # PUCT 常数，控制先验影响
 # 默认模拟次数
 DEFAULT_NUM_SIMULATIONS = 100
 
+# 最大搜索深度
+DEFAULT_MAX_DEPTH = 30
+
 
 class MCTSNode:
     """MCTS 树节点"""
@@ -69,9 +72,10 @@ class MCTS:
     - c_puct: 探索常数
     """
     
-    def __init__(self, network, num_simulations: int = DEFAULT_NUM_SIMULATIONS):
+    def __init__(self, network, num_simulations: int = DEFAULT_NUM_SIMULATIONS, max_depth: int = DEFAULT_MAX_DEPTH):
         self.network = network
         self.num_simulations = num_simulations
+        self.max_depth = max_depth
         self.root: Optional[MCTSNode] = None
         self._cache: Dict[str, MCTSNode] = {}  # 用于去重的缓存
         
@@ -111,7 +115,7 @@ class MCTS:
         
         return best_move, best_value, move_probs
         
-    def _run_simulation(self, node: MCTSNode) -> float:
+    def _run_simulation(self, node: MCTSNode, depth: int = 0) -> float:
         """
         运行一次模拟
         
@@ -120,21 +124,25 @@ class MCTS:
         # 如果是终端节点，直接返回价值
         if node.is_terminal():
             return self._get_terminal_value(node.state)
-            
+
+        # 达到深度限制，停止递归，用神经网络评估当前节点
+        if depth >= self.max_depth:
+            return self._expand_and_evaluate(node)
+
         # 如果节点未展开，先展开
         if not node.is_expanded():
             return self._expand_and_evaluate(node)
-            
+
         # PUCT 选择
         move = self._puct_select(node)
         child = node.children[move]
-        
-        # 递归模拟
-        value = self._run_simulation(child)
-        
+
+        # 递归模拟（depth + 1）
+        value = self._run_simulation(child, depth + 1)
+
         # 反向传播更新
         self._backup(node, value)
-        
+
         return value
         
     def _expand_and_evaluate(self, node: MCTSNode) -> float:
