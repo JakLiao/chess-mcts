@@ -3,21 +3,17 @@
 国际象棋 AlphaZero 风格训练 - 主入口
 
 用法:
-    python main_train.py                        # 使用默认参数开始训练
-    python main_train.py --iterations 100      # 指定迭代次数
-    python main_train.py --games 50           # 每轮自对弈局数
-    python main_train.py --sims 100           # MCTS 模拟次数
-    python main_train.py --resume             # 从最新检查点恢复
-    python main_train.py --test               # 测试模式 (生成少量数据)
-    python main_train.py --workers 8          # 并行 self-play worker 数量
+    python -m entry.main_train                        # 使用默认参数开始训练
+    python -m entry.main_train --iterations 100      # 指定迭代次数
+    python -m entry.main_train --games 50           # 每轮自对弈局数
+    python -m entry.main_train --sims 100           # MCTS 模拟次数
+    python -m entry.main_train --resume             # 从最新检查点恢复
+    python -m entry.main_train --test               # 测试模式 (生成少量数据)
+    python -m entry.main_train --workers 8          # 并行 self-play worker 数量
 """
 import argparse
-import torch
 import os
-import sys
-
-# 添加当前目录到路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import torch
 
 from src.network_pytorch import ChessNet
 from src.trainer import train, Trainer

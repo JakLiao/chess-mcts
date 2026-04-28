@@ -9,9 +9,9 @@
 4. 输出 UCI 格式的着法建议
 
 运行:
-    python main.py                          # 标准开局 + NumPy 网络
-    python main.py --model models/model_latest.pt   # PyTorch 模型
-    python main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"  # 特定局面
+    python -m entry.main                          # 标准开局 + NumPy 网络
+    python -m entry.main --model models/model_latest.pt   # PyTorch 模型
+    python -m entry.main "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"  # 特定局面
 """
 import numpy as np
 import time
