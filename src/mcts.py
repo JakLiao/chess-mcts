@@ -7,7 +7,8 @@ from typing import Dict, List, Optional, Tuple
 import math
 
 from src.chess_types import BoardState, Move, Piece
-from src.network import board_to_stanley, move_to_index, index_to_move, NUM_MOVES, ChessNet
+from src.network import board_to_stanley, move_to_index, NUM_MOVES, ChessNet
+from src.move_encoding import index_to_move
 from src.transposition_table import TranspositionTable, TT_EXACT, FLAG_EXACT
 
 # MCTS 超参数
@@ -191,7 +192,7 @@ class MCTS:
         best_move_for_tt = None
         if len(policy) > 0:
             best_idx = int(policy.argmax())
-            best_move_for_tt = index_to_move(best_idx, node.state)
+            best_move_for_tt = index_to_move(best_idx)  # returns Move object
         
         # 创建子节点
         for move in legal_moves:

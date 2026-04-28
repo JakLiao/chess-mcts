@@ -7,7 +7,7 @@ import numpy as np
 from typing import Tuple, Dict
 
 from src.chess_types import Piece, BoardState
-from src.move_encoding import move_to_index as _move_to_idx, index_to_move as _index_to_move, get_num_moves
+from src.move_encoding import move_to_index as _move_to_idx, index_to_move as _index_to_move, get_num_moves, Move
 
 # 网络超参数
 BATCH_SIZE = 1

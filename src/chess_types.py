@@ -638,13 +638,13 @@ class BoardState:
                     if not self.is_square_attacked(r * 8 + 4, not is_white) and \
                        not self.is_square_attacked(r * 8 + 5, not is_white) and \
                        not self.is_square_attacked(r * 8 + 6, not is_white):
-                        moves.append(r * 8 + 6)
+                        moves.append((r * 8 + 4, r * 8 + 6, 'WK' if is_white else 'BK'))
             if self.castling_rights[1] if is_white else self.castling_rights[3]:  # 长易位
                 if self.board[r][3] == Piece.EMPTY and self.board[r][2] == Piece.EMPTY and self.board[r][1] == Piece.EMPTY:
                     if not self.is_square_attacked(r * 8 + 4, not is_white) and \
                        not self.is_square_attacked(r * 8 + 3, not is_white) and \
                        not self.is_square_attacked(r * 8 + 2, not is_white):
-                        moves.append(r * 8 + 2)
+                        moves.append((r * 8 + 4, r * 8 + 2, 'WQ' if is_white else 'BQ'))
                         
         return moves
         

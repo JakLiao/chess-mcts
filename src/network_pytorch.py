@@ -13,11 +13,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Tuple
 
+from src.move_encoding import NUM_MOVES
+
 # 超参数
 INPUT_CHANNELS = 18
 BOARD_SIZE = 8
-# 着法空间大小 (0-1791 普通 + 1792-1983 非后升变 + 1984-1991 吃过路兵 + 1992-1995 易位 = 1996, 向上取整到 2048)
-NUM_MOVES = 2048
 
 # 残差块数 (AlphaZero 使用 19 个，这里用 8 个作为平衡)
 NUM_RESIDUAL_BLOCKS = 8

@@ -14,3 +14,4 @@ data/
 # 临时文件
 *.pyc
 *.pyo
+.canonical_moves_cache.json
