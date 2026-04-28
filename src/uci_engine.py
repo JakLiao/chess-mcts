@@ -239,8 +239,16 @@ class MCTS:
                max_depth: Optional[int] = None,
                max_time_ms: Optional[int] = None,
                multipv: int = 1,
-               callback=None) -> Tuple[Move, float, List[Tuple[Move, float]]]:
+               callback=None,
+               num_simulations: Optional[int] = None) -> Tuple[Move, float, List[Tuple[Move, float]]]:
         self._stop_flag = False
+
+        # 如果没有指定 num_simulations，用实例默认值
+        # 如果指定了 max_depth 但 num_simulations 太小，扩大上限（深度约束优先）
+        if num_simulations is None:
+            num_simulations = self.num_simulations
+        if max_depth is not None and num_simulations < 100000:
+            num_simulations = 100000
 
         if (self.root is None or
                 self._state_key(state) != self._state_key(self.root.state)):
@@ -250,9 +258,11 @@ class MCTS:
         depth_reached = [0]
 
         if self.num_threads <= 1:
-            self._search_single(start_time, max_depth, max_time_ms, callback, depth_reached)
+            self._search_single(start_time, max_depth, max_time_ms, callback, depth_reached,
+                                num_simulations=num_simulations)
         else:
-            self._search_parallel(start_time, max_depth, max_time_ms, callback, depth_reached)
+            self._search_parallel(start_time, max_depth, max_time_ms, callback, depth_reached,
+                                  num_simulations=num_simulations, num_threads=self.num_threads)
 
         move_probs = self._get_move_probs(self.root)
         if not move_probs:
@@ -267,9 +277,10 @@ class MCTS:
 
         return best_move, best_value, move_probs_sorted
 
-    def _search_single(self, start_time, max_depth, max_time_ms, callback, depth_reached):
+    def _search_single(self, start_time, max_depth, max_time_ms, callback, depth_reached,
+                        num_simulations: int):
         sim = 0
-        while not self._stop_flag and sim < self.num_simulations:
+        while not self._stop_flag and sim < num_simulations:
             sim += 1
             depth = self._run_simulation(self.root)
             depth_reached[0] = max(depth_reached[0], depth)
@@ -286,11 +297,12 @@ class MCTS:
             if max_time_ms and elapsed_ms >= max_time_ms:
                 break
 
-    def _search_parallel(self, start_time, max_depth, max_time_ms, callback, depth_reached):
+    def _search_parallel(self, start_time, max_depth, max_time_ms, callback, depth_reached,
+                          num_simulations: int, num_threads: int):
         def worker():
             local_root = MCTSNode(self.root.state)
             sim = 0
-            while not self._stop_flag and sim < self.num_simulations:
+            while not self._stop_flag and sim < num_simulations:
                 sim += 1
                 depth = self._run_simulation(local_root)
                 depth_reached[0] = max(depth_reached[0], depth)
@@ -643,10 +655,15 @@ class UCIEngine:
                 self._send_info(depth, seldepth, nodes, nps, pv,
                               multipv_idx=rank, eval_score=-raw_value)
 
+        effective_sims = self.mcts.num_simulations
+        if max_depth is not None and effective_sims < 100000:
+            effective_sims = 100000
+
         def search_worker():
             result = self.mcts.search(self.current_state,
                                       max_depth=max_depth, max_time_ms=max_time_ms,
-                                      multipv=self.multipv, callback=callback)
+                                      multipv=self.multipv, callback=callback,
+                                      num_simulations=effective_sims)
             self._search_result = result
             self._search_done.set()
             if not self._stop_flag:
