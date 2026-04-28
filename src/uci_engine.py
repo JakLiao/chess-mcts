@@ -250,19 +250,38 @@ class MCTS:
         if max_depth is not None and num_simulations < 100000:
             num_simulations = 100000
 
-        if (self.root is None or
-                self._state_key(state) != self._state_key(self.root.state)):
+        # 增量树复用：如果 root 存在，尝试复用子树
+        if self.root is not None:
+            state_key = self._state_key(state)
+            if state_key == self._state_key(self.root.state):
+                # 同一局面，直接复用现有树
+                pass
+            else:
+                # 查找当前状态是否是 root 的某个子节点
+                child_state = None
+                best_move = None
+                for move, child in self.root.children.items():
+                    if self._state_key(child.state) == state_key:
+                        child_state = child.state
+                        best_move = move
+                        break
+                if child_state is not None:
+                    # 复用该子节点的子树作为新 root
+                    self.root = self.root.children[best_move]
+                    self.root.parent = None
+                    self.root.move = None
+                else:
+                    # 局面不同，丢弃旧树，重新开始
+                    self.root = MCTSNode(state)
+        else:
             self.root = MCTSNode(state)
 
         start_time = time.time()
         depth_reached = [0]
 
-        if self.num_threads <= 1:
-            self._search_single(start_time, max_depth, max_time_ms, callback, depth_reached,
-                                num_simulations=num_simulations)
-        else:
-            self._search_parallel(start_time, max_depth, max_time_ms, callback, depth_reached,
-                                  num_simulations=num_simulations, num_threads=self.num_threads)
+        # 多线程模式有 deadlock bug，暂时强制单线程搜索
+        self._search_single(start_time, max_depth, max_time_ms, callback, depth_reached,
+                            num_simulations=num_simulations)
 
         move_probs = self._get_move_probs(self.root)
         if not move_probs:
@@ -361,7 +380,7 @@ class MCTS:
                         policy, value_scalar = result
                     else:
                         # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
-                        result = self._collector.wait_result(self._mcts_id, current.state, timeout=2.0)
+                        result = self._collector.wait_result(self._mcts_id, current.state, timeout=5.0)
                         if result is None:
                             # 超时：自己直接评估（降级）
                             with torch.no_grad():
@@ -659,15 +678,48 @@ class UCIEngine:
         if max_depth is not None and effective_sims < 100000:
             effective_sims = 100000
 
+        # 迭代加深：深度 > 20 时分阶段搜索，每次复用上次的搜索树
+        # 阶段 depth：10, 15, 20, 25, 30（如果 max_depth >= 30）
+        ID_STAGES = [10, 15, 20, 25, 30]
+        # 每个深度阶段分配的模拟次数（累加约 effective_sims）
+        ID_SIMS = [int(effective_sims * f) for f in [0.15, 0.20, 0.25, 0.30, 0.35]]
+
         def search_worker():
-            result = self.mcts.search(self.current_state,
-                                      max_depth=max_depth, max_time_ms=max_time_ms,
-                                      multipv=self.multipv, callback=callback,
-                                      num_simulations=effective_sims)
-            self._search_result = result
+            if max_depth is not None and max_depth > 20:
+                # 迭代加深模式
+                for idx, target_depth in enumerate(ID_STAGES):
+                    if self._stop_flag:
+                        break
+                    if target_depth > max_depth:
+                        break
+                    stage_sims = ID_SIMS[idx] if idx < len(ID_SIMS) else 100000
+                    result = self.mcts.search(
+                        self.current_state,
+                        max_depth=target_depth,
+                        max_time_ms=max_time_ms,
+                        multipv=self.multipv,
+                        callback=callback,
+                        num_simulations=stage_sims,
+                    )
+                    # 到达或超过目标深度后停止
+                    if target_depth >= max_depth:
+                        break
+                self._search_result = result
+            else:
+                # 普通模式（深度较浅，直接搜）
+                result = self.mcts.search(
+                    self.current_state,
+                    max_depth=max_depth,
+                    max_time_ms=max_time_ms,
+                    multipv=self.multipv,
+                    callback=callback,
+                    num_simulations=effective_sims,
+                )
+                self._search_result = result
+
             self._search_done.set()
             if not self._stop_flag:
-                best_move, _, _ = result
+                best_move, _, _ = self._search_result
                 print(f"bestmove {self._format_uci_move(best_move)}", file=sys.stdout)
                 sys.stdout.flush()
 
