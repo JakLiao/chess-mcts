@@ -45,7 +45,7 @@ class BatchCollectorNB:
     - wait_result() 阻塞等待（用事件通知）
     """
 
-    def __init__(self, net: ChessNet, device: str, max_batch: int = 128):
+    def __init__(self, net: ChessNet, device: str, max_batch: int = 256):
         self.net = net
         self.device = device
         self.max_batch = max_batch
@@ -458,7 +458,7 @@ class UCIEngine:
         self.net.eval()
         print(f"Model loaded on {device} (batch MCTS, threads={num_threads})", file=sys.stderr)
 
-        self._collector = BatchCollectorNB(self.net, self.device, max_batch=128)
+        self._collector = BatchCollectorNB(self.net, self.device, max_batch=256)
         self._collector.start()
         self.mcts = MCTS(self.net, num_simulations=num_simulations, device=device,
                           num_threads=num_threads, batch_collector=self._collector)

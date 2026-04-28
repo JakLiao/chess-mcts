@@ -27,16 +27,16 @@ def parse_args():
                         help='训练迭代次数 (default: 100)')
     parser.add_argument('--games', type=int, default=100,
                         help='每次迭代自对弈的局数 (default: 100)')
-    parser.add_argument('--sims', type=int, default=200,
-                        help='每步的 MCTS 模拟次数 (default: 200)')
+    parser.add_argument('--sims', type=int, default=400,
+                        help='每步的 MCTS 模拟次数 (default: 400)')
     parser.add_argument('--max-moves', type=int, default=400,
                         help='每局最大步数 (default: 400)')
-    parser.add_argument('--batch-size', type=int, default=256,
-                        help='训练批量大小 (default: 256)')
+    parser.add_argument('--batch-size', type=int, default=512,
+                        help='训练批量大小 (default: 512)')
     parser.add_argument('--lr', type=float, default=0.001,
                         help='学习率 (default: 0.001)')
-    parser.add_argument('--workers', type=int, default=8,
-                        help='Self-play 并行 worker 数量 (default: 8, 0=禁用并行)')
+    parser.add_argument('--workers', type=int, default=12,
+                        help='Self-play 并行 worker 数量 (default: 12, 0=禁用并行)')
     
     # 模型参数
     parser.add_argument('--channels', type=int, default=128,

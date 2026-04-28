@@ -71,7 +71,7 @@ def run_with_numpy(state: BoardState, fen: str, num_sims: int):
     return best_move, value, move_probs, elapsed
 
 
-def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int, num_threads: int = 4):
+def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int, num_threads: int = 12):
     """使用 PyTorch 网络 + 多线程并行 MCTS 搜索
 
     每线程独立 MCTS 实例，共用同一个 BatchCollectorNB 凑 batch 送 GPU。
@@ -79,6 +79,8 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     """
     print("\n[使用 PyTorch 网络]")
     import torch
+    # 用满 CPU 线程
+    torch.set_num_threads(16)
     from src.network_pytorch import ChessNet as ChessNetPT, board_to_tensor
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -95,7 +97,7 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
 
     # 创建共享的批量收集器（非阻塞 GPU 评估）
     from src.uci_engine import BatchCollectorNB, MCTS as MCTS_PT
-    collector = BatchCollectorNB(net, device, max_batch=128)
+    collector = BatchCollectorNB(net, device, max_batch=256)
     collector.start()
 
     # 每线程的 MCTS 实例
@@ -148,9 +150,6 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     # 等待所有搜索线程结束（主线程超时后统一叫停）
     for t in threads:
         t.join()
-
-    elapsed = time.time() - start_time
-    collector.stop()
 
     elapsed = time.time() - start_time
     collector.stop()
@@ -301,10 +300,10 @@ if __name__ == "__main__":
                         help='PyTorch 模型路径 (.pt)，指定则使用 PyTorch 版本')
     parser.add_argument('--demo', action='store_true',
                         help='运行连续走棋演示')
-    parser.add_argument('--sims', type=int, default=100,
-                        help='MCTS 模拟次数 (默认: 100)')
-    parser.add_argument('--threads', type=int, default=4,
-                        help='并行搜索线程数 (默认: 4)')
+    parser.add_argument('--sims', type=int, default=400,
+                        help='MCTS 模拟次数 (默认: 400)')
+    parser.add_argument('--threads', type=int, default=12,
+                        help='并行搜索线程数 (默认: 12)')
     args = parser.parse_args()
 
     if args.demo:
