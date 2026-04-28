@@ -457,7 +457,7 @@ def generate_training_samples(
 
         if mirror_augment:
             # 镜像翻转
-            from game_state import mirror_board_state
+            from src.game_state import mirror_board_state
             mirrored_board = mirror_board_state(board)
             mirror_tensor = board_to_tensor(mirrored_board).numpy()
             batch_states.append(mirror_tensor)
@@ -484,7 +484,7 @@ def generate_training_samples(
                 # UCI -> Move
                 # 注意: 镜像时着法也要镜像
                 if is_mirror:
-                    from game_state import mirror_move
+                    from src.game_state import mirror_move
                     # 需要先转换 UCI -> Move
                     # 用 BoardState 的 uci_to_move
                     board_orig = BoardState()
@@ -534,7 +534,7 @@ def generate_training_samples(
             move_uci = first_move
 
             if is_mirror:
-                from game_state import mirror_move
+                from src.game_state import mirror_move
                 board_orig = BoardState()
                 board_orig.set_from_fen(puzzle.fen)
                 move = board_orig.uci_to_move(move_uci)

@@ -74,7 +74,7 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     """使用 PyTorch 网络运行"""
     print("\n[使用 PyTorch 网络]")
     import torch
-    from network_pytorch import ChessNet as ChessNetPT, board_to_tensor
+    from src.network_pytorch import ChessNet as ChessNetPT, board_to_tensor
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
@@ -89,7 +89,7 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     print("Model loaded.")
 
     # 创建 PyTorch MCTS 包装器
-    from uci_engine import MCTS as MCTS_PT
+    from src.uci_engine import MCTS as MCTS_PT
 
     print(f"正在运行 MCTS 搜索 ({num_sims} 次模拟)...")
     mcts = MCTS_PT(net, num_simulations=num_sims, device=device)
@@ -155,7 +155,7 @@ def main():
     print("神经网络直接评估:")
     if args.model:
         import torch
-        from network_pytorch import ChessNet as ChessNetPT, board_to_tensor
+        from src.network_pytorch import ChessNet as ChessNetPT, board_to_tensor
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         net = ChessNetPT().to(device)
         ckpt = torch.load(args.model, map_location=device)

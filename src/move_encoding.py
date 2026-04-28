@@ -161,7 +161,7 @@ def is_non_queen_promotion(move: Move) -> bool:
 
 def is_en_passant(from_sq: int, to_sq: int, board) -> bool:
     """检查着法是否为吃过路兵"""
-    from chess_types import Piece
+    from src.chess_types import Piece
     piece = board[from_sq // 8][from_sq % 8]
     to_col = to_sq % 8
     from_col = from_sq % 8

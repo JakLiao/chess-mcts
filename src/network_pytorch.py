@@ -174,7 +174,7 @@ def board_to_tensor(state) -> torch.Tensor:
         torch.Tensor: [18, 8, 8] 张量
     """
     import numpy as np
-    from chess_types import Piece
+    from src.chess_types import Piece
     
     planes = np.zeros((18, 8, 8), dtype=np.float32)
     
