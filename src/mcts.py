@@ -6,8 +6,8 @@ import numpy as np
 from typing import Dict, List, Optional, Tuple
 import math
 
-from chess_types import BoardState, Move, Piece
-from network import board_to_stanley, move_to_index, index_to_move, NUM_MOVES, ChessNet
+from src.chess_types import BoardState, Move, Piece
+from src.network import board_to_stanley, move_to_index, index_to_move, NUM_MOVES, ChessNet
 
 # MCTS 超参数
 PUCT_C1 = 1.25  # PUCT 常数，控制探索

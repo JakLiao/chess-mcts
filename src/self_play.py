@@ -18,10 +18,10 @@ import numpy as np
 from typing import List, Tuple, Dict, Optional, Set
 import random
 
-from chess_types import BoardState, STARTING_FEN, Move
-from game_state import GameState, mirror_board_state, mirror_move
-from network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
-from move_encoding import move_to_index
+from src.chess_types import BoardState, STARTING_FEN, Move
+from src.game_state import GameState, mirror_board_state, mirror_move
+from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
+from src.move_encoding import move_to_index
 
 
 # MCTS 超参数

@@ -18,10 +18,10 @@ import time
 import sys
 import os
 
-from chess_types import BoardState, STARTING_FEN
-from move_encoding import move_to_index
-from network import ChessNet as ChessNetNumpy, board_to_stanley, NUM_MOVES
-from mcts import MCTS, DEFAULT_NUM_SIMULATIONS
+from src.chess_types import BoardState, STARTING_FEN
+from src.move_encoding import move_to_index
+from src.network import ChessNet as ChessNetNumpy, board_to_stanley, NUM_MOVES
+from src.mcts import MCTS, DEFAULT_NUM_SIMULATIONS
 
 
 def print_board(state: BoardState):

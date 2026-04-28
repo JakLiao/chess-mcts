@@ -15,9 +15,9 @@ import os
 import time
 from typing import List, Dict, Tuple, Optional
 
-from network_pytorch import ChessNet, NUM_MOVES
-from self_play import generate_self_play_data
-from self_play_parallel import generate_parallel_games
+from src.network_pytorch import ChessNet, NUM_MOVES
+from src.self_play import generate_self_play_data
+from src.self_play_parallel import generate_parallel_games
 
 
 class ChessDataset(Dataset):

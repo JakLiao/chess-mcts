@@ -33,9 +33,9 @@ from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from chess_types import BoardState, Move
-from move_encoding import move_to_index
-from network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
+from src.chess_types import BoardState, Move
+from src.move_encoding import move_to_index
+from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
 
 
 # =============================================================================

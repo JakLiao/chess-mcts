@@ -10,7 +10,7 @@
 与 python-chess 对比验证，确保编码覆盖所有合法着法。
 """
 from typing import List, Tuple, Dict, Optional, Set
-from chess_types import Move
+from src.chess_types import Move
 
 # =============================================================================
 # 编码空间设计

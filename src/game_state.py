@@ -8,7 +8,7 @@
 - 僵局检测 (无合法着法但未将军)
 """
 from typing import List, Tuple, Optional, Set, Dict
-from chess_types import BoardState, Piece, Move, STARTING_FEN
+from src.chess_types import BoardState, Piece, Move, STARTING_FEN
 import hashlib
 
 

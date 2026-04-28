@@ -16,13 +16,13 @@ import os
 import tempfile
 import time
 
-from chess_types import BoardState, STARTING_FEN, Move
-from game_state import GameState, mirror_board_state, mirror_move
-from network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
-from move_encoding import move_to_index
+from src.chess_types import BoardState, STARTING_FEN, Move
+from src.game_state import GameState, mirror_board_state, mirror_move
+from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
+from src.move_encoding import move_to_index
 
 # 导入原有的 MCTS 组件（worker 中重新导入避免 pickle 问题）
-from self_play import SelfPlayGame, DEFAULT_SIMULATIONS
+from src.self_play import SelfPlayGame, DEFAULT_SIMULATIONS
 
 
 # =============================================================================
@@ -222,4 +222,4 @@ def generate_parallel_games(
 # =============================================================================
 
 # 导入原有函数供兼容（避免改动过大）
-from self_play import generate_self_play_data
+from src.self_play import generate_self_play_data

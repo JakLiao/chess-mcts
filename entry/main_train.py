@@ -19,8 +19,8 @@ import sys
 # 添加当前目录到路径
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from network_pytorch import ChessNet
-from trainer import train, Trainer
+from src.network_pytorch import ChessNet
+from src.trainer import train, Trainer
 
 
 def parse_args():

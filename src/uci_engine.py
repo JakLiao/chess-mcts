@@ -31,12 +31,12 @@ import torch
 from typing import Optional, List, Tuple, Dict
 
 # 项目模块
-from network_pytorch import ChessNet, board_to_tensor
-from chess_types import BoardState, Move, STARTING_FEN
-from move_encoding import move_to_index
+from src.network_pytorch import ChessNet, board_to_tensor
+from src.chess_types import BoardState, Move, STARTING_FEN
+from src.move_encoding import move_to_index
 
 # 确保 mcts 能找到 board_to_stanley（用于 numpy 分支）
-from network import board_to_stanley as _board_to_stanley_numpy
+from src.network import board_to_stanley as _board_to_stanley_numpy
 
 
 # ============================================================================
