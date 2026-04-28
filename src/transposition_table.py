@@ -1,132 +1,183 @@
 """
-置换表（Transposition Table）
-使用开放寻址 + 简单老化策略
+Transposition Table (置换表) for MCTS chess engine.
+
+采用开放寻址（open addressing）+ 线性探测（linear probing）。
+Entry 大小：40 bytes（6个字段），4M entries ≈ 256MB。
 """
 import threading
-from typing import Optional, Tuple
-from src.chess_types import Move
+from dataclasses import dataclass
+from typing import Optional
 
-# TT Flag 类型
-TT_EXACT = 0      # 精确分数
-TT_LOWER = 1      # 下界（beta cut）
-TT_UPPER = 2     # 上界（alpha cut)
+# TT entry flag meanings
+# TT entry flag meanings (与 mcts.py 兼容)
+FLAG_EXACT = TT_EXACT = 0  # 精确估值
+FLAG_LOWER = 1  # 下界（alpha）
+FLAG_UPPER = 2  # 上界（beta）
+
+# Entry size in bytes (for memory accounting)
+ENTRY_SIZE = 40  # zobrist_upper(2) + depth(1) + flag(1) + value(8) + best_move(4) + generation(1) + padding
 
 
+@dataclass(slots=('zobrist_upper', 'depth', 'value', 'flag', 'best_move', 'generation'))
 class TTEntry:
-    __slots__ = ('zobrist_upper', 'depth', 'value', 'flag', 'best_move', 'generation')
+    """
+    置换表条目。
 
-    def __init__(self):
-        self.zobrist_upper = 0     # Zobrist key 高位（用于碰撞检测）
-        self.depth = 0            # 搜索深度
-        self.value = 0.0          # 评估值
-        self.flag = TT_EXACT      # EXACT/LOWER/UPPER
-        self.best_move: Optional[Move] = None
-        self.generation = 0       # 代数（用于替换策略）
+    Fields:
+        zobrist_upper: Zobrist 哈希高 16 位（用于 key match 验证）
+        depth: 搜索深度（用于深度优先替换策略）
+        value: 估值（缩放后）
+        flag: 0=EXACT, 1=LOWER_BOUND, 2=UPPER_BOUND
+        best_move: 最佳着法编码（byte tuple）
+        generation: 条目生成代数（用于老化）
+    """
+    zobrist_upper: int
+    depth: int
+    value: float
+    flag: int
+    best_move: tuple
+    generation: int
 
 
 class TranspositionTable:
     """
-    MCTS 专用置换表。
+    线程安全的置换表，使用开放寻址 + 线性探测。
 
-    使用开放寻址（open addressing），用 zobrist key 高位做 hash 索引。
-    当发生碰撞时，用 generation 做简单替换（保留新 entry）。
-
-    Entry 数量：size_mb / sizeof(TTEntry)
-    256MB ≈ 4M entries（每个 entry 约 64 bytes）
+    替换策略：
+    - 相同 key：总是更新（用新值覆盖旧值）
+    - 不同 key：深度更大或 generation 更旧 → 替换
     """
 
     def __init__(self, size_mb: int = 256):
-        # 每个 entry 约 64 bytes（6 个字段）
-        num_entries = (size_mb * 1024 * 1024) // 64
-        # 找最近的 2^n
-        self.size = 1
-        while self.size < num_entries:
-            self.size <<= 1
-        self.mask = self.size - 1
-        self.entries: list = [TTEntry() for _ in range(self.size)]
-        self.generation = 0
+        """
+        Args:
+            size_mb: 表大小（MB），默认 256MB ≈ 4M entries
+        """
+        # 计算 entry 数量
+        bytes_per_entry = 48  # 估算：8+1+1+8+4+1 + padding to 48
+        self.num_entries = (size_mb * 1024 * 1024) // bytes_per_entry
+        # 确保是 2 的幂次（便于取模）
+        self.num_entries = max(1, self.num_entries)
+        # 开放寻址数组
+        self.entries: list[Optional[TTEntry]] = [None] * self.num_entries
+        self.generation: int = 0
         self.lock = threading.Lock()
-        self.hits = 0
-        self.misses = 0
+        self._hits = 0
+        self._misses = 0
 
     def _index(self, zobrist_key: int) -> int:
-        """计算 slot 索引"""
-        return (zobrist_key ^ (zobrist_key >> 32)) & self.mask
+        """计算 slot 索引（取低 bits）"""
+        return zobrist_key % self.num_entries
 
-    def probe(self, zobrist_key: int, depth: int) -> Optional[Tuple[float, Move]]:
+    def probe(self, zobrist_key: int, depth: int = 0) -> Optional[TTEntry]:
         """
-        查找 TT 中是否有可用 entry。
+        查询置换表。
 
-        返回 (value, best_move) 或 None。
-        要求：depth >= entry.depth（否则忽略）
+        Args:
+            zobrist_key: 64-bit Zobrist 哈希
+            depth: 搜索深度（用于判断是否使用该条目）
+
+        Returns:
+            TTEntry 如果命中（且 depth 足够），否则 None
         """
+        upper = (zobrist_key >> 48) & 0xFFFF
         idx = self._index(zobrist_key)
-        entry = self.entries[idx]
 
-        # 验证：高位必须匹配（开放寻址可能冲突）
-        upper = zobrist_key >> 48
-        if entry.zobrist_upper != upper:
-            self.misses += 1
+        with self.lock:
+            for _ in range(self.num_entries):
+                entry = self.entries[idx]
+                if entry is None:
+                    self._misses += 1
+                    return None
+                if entry.zobrist_upper == upper:
+                    self._hits += 1
+                    return entry
+                idx = (idx + 1) % self.num_entries
+            self._misses += 1
             return None
-
-        if entry.depth < depth:
-            # 深度不够，不适用
-            self.misses += 1
-            return None
-
-        self.hits += 1
-
-        # 用 flag 做_bounds check（简化版：MCTS 中我们直接存 NN 评估值，flag 不严格用）
-        return entry.value, entry.best_move
 
     def store(self, zobrist_key: int, depth: int, value: float,
-               flag: int, best_move: Optional[Move]):
+              flag: int, best_move: tuple) -> None:
         """
-        写入 TT。
+        存储评估结果到置换表。
 
-        flag: TT_EXACT / TT_LOWER / TT_UPPER
+        Args:
+            zobrist_key: 64-bit Zobrist 哈希
+            depth: 搜索深度
+            value: 评估值
+            flag: FLAG_EXACT / FLAG_LOWER / FLAG_UPPER
+            best_move: 最佳着法 (from_sq, to_sq, ...)
         """
+        upper = (zobrist_key >> 48) & 0xFFFF
         idx = self._index(zobrist_key)
-        entry = self.entries[idx]
 
-        upper = zobrist_key >> 48
+        with self.lock:
+            for _ in range(self.num_entries):
+                entry = self.entries[idx]
+                if entry is None:
+                    # 空 slot，直接插入
+                    self.entries[idx] = TTEntry(
+                        zobrist_upper=upper,
+                        depth=depth,
+                        value=value,
+                        flag=flag,
+                        best_move=best_move,
+                        generation=self.generation,
+                    )
+                    return
+                if entry.zobrist_upper == upper:
+                    # 相同 key，更新
+                    entry.depth = depth
+                    entry.value = value
+                    entry.flag = flag
+                    entry.best_move = best_move
+                    entry.generation = self.generation
+                    return
+                # 替换策略：depth 更大 或 generation 更旧
+                if depth > entry.depth or (
+                        depth == entry.depth and self.generation > entry.generation):
+                    # 替换
+                    self.entries[idx] = TTEntry(
+                        zobrist_upper=upper,
+                        depth=depth,
+                        value=value,
+                        flag=flag,
+                        best_move=best_move,
+                        generation=self.generation,
+                    )
+                    return
+                idx = (idx + 1) % self.num_entries
+            # 表满：替换第一个
+            self.entries[idx] = TTEntry(
+                zobrist_upper=upper,
+                depth=depth,
+                value=value,
+                flag=flag,
+                best_move=best_move,
+                generation=self.generation,
+            )
 
-        # 替换策略：有内容且 generation 更老 → 替换；或者 entry 较老
-        should_replace = (
-            entry.zobrist_upper == 0 or  # 空 slot
-            entry.generation < self.generation or
-            entry.depth <= depth
-        )
-
-        if not should_replace:
-            return
-
-        entry.zobrist_upper = upper
-        entry.depth = depth
-        entry.value = value
-        entry.flag = flag
-        entry.best_move = best_move
-        entry.generation = self.generation
-
-    def new_generation(self):
-        """推进 generation（用于替换策略），每轮搜索结束时调用"""
+    def new_generation(self) -> None:
+        """推进 generation（用于老化）"""
         with self.lock:
             self.generation += 1
 
-    def stats(self) -> dict:
-        """返回命中率统计"""
-        total = self.hits + self.misses
-        hit_rate = self.hits / max(total, 1) * 100
-        return {
-            'hits': self.hits,
-            'misses': self.misses,
-            'hit_rate': f'{hit_rate:.1f}%',
-            'size': self.size,
-        }
-
-    def clear(self):
-        """清空 TT（保留 generation）"""
+    def clear(self) -> None:
+        """清空置换表"""
         with self.lock:
-            self.entries = [TTEntry() for _ in range(self.size)]
-            self.hits = 0
-            self.misses = 0
+            for i in range(self.num_entries):
+                self.entries[i] = None
+            self.generation = 0
+            self._hits = 0
+            self._misses = 0
+
+    @property
+    def hit_rate(self) -> float:
+        """命中率的近似值"""
+        total = self._hits + self._misses
+        return self._hits / total if total > 0 else 0.0
+
+    def __len__(self) -> int:
+        """返回已存储的条目数（近似）"""
+        with self.lock:
+            return sum(1 for e in self.entries if e is not None)

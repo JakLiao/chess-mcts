@@ -8,7 +8,7 @@ import math
 
 from src.chess_types import BoardState, Move, Piece
 from src.network import board_to_stanley, move_to_index, index_to_move, NUM_MOVES, ChessNet
-from src.transposition_table import TranspositionTable, TT_EXACT
+from src.transposition_table import TranspositionTable, TT_EXACT, FLAG_EXACT
 
 # MCTS 超参数
 PUCT_C1 = 1.25  # PUCT 常数，控制探索
@@ -156,28 +156,28 @@ class MCTS:
             # 无合法着法，游戏结束
             return self._get_terminal_value(node.state)
         
-        # TT 查找（优先复用已知结果）
+        # TT 查找（优先复用已知结果，跳过 NN 评估以提速）
         key = node.state.zobrist_key
-        best_move_for_tt = None
+        tt_entry = None
+        tt_hit = False
         if self.tt is not None:
-            result = self.tt.probe(key, depth=1)
-            if result is not None:
-                value_from_tt, best_move_for_tt = result
+            tt_entry = self.tt.probe(key)
+            if tt_entry is not None:
+                # TT 命中：跳过 NN，直接用 TT value
                 node.visit_count += 1
-                node.value_sum += value_from_tt
-                # 仍然展开节点（用于后续搜索），但直接用 TT 的 value
-                state_planes = board_to_stanley(node.state)[np.newaxis, ...]
-                policy, value = self.network(state_planes, training=False)
-                policy = policy[0].numpy() if hasattr(policy, 'numpy') else policy[0]
-                value = value[0].numpy() if hasattr(value, 'numpy') else value[0]
-                value_scalar = float(value.flatten()[0]) if hasattr(value, 'flatten') else float(value)
+                node.value_sum += tt_entry.value
+                # 如果有最佳着法，直接创建该子节点
+                if tt_entry.best_move is not None and tt_entry.best_move in legal_moves:
+                    child_state = node.state.make_move(tt_entry.best_move)
+                    child = MCTSNode(child_state, parent=node, move=tt_entry.best_move, prior=1.0)
+                    node.children[tt_entry.best_move] = child
+                # 其他子节点仍需展开（用统一先验）
                 for move in legal_moves:
-                    move_idx = move_to_index(move, node.state)
-                    prior = policy[move_idx] if move_idx < len(policy) else 0.0
-                    new_state = node.state.make_move(move)
-                    child = MCTSNode(new_state, parent=node, move=move, prior=prior)
-                    node.children[move] = child
-                return value_scalar
+                    if move not in node.children:
+                        child_state = node.state.make_move(move)
+                        child = MCTSNode(child_state, parent=node, move=move, prior=0.0)
+                        node.children[move] = child
+                return tt_entry.value
             
         # 神经网络评估
         state_planes = board_to_stanley(node.state)[np.newaxis, ...]  # 添加 batch 维度

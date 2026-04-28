@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from src.network_pytorch import ChessNet, board_to_tensor
 from src.chess_types import BoardState, Move, STARTING_FEN
-from src.move_encoding import move_to_index
+from src.move_encoding import move_to_index, index_to_move
 from src.transposition_table import TranspositionTable, TT_EXACT
 
 NUM_SIMS_PER_BATCH = 16
@@ -331,9 +331,9 @@ class MCTS:
                 # TT 查找
                 tt_hit = False
                 if self.tt is not None:
-                    tt_result = self.tt.probe(key, depth=1)
-                    if tt_result is not None:
-                        value_scalar, _ = tt_result
+                    tt_entry = self.tt.probe(key)
+                    if tt_entry is not None:
+                        value_scalar = tt_entry.value
                         tt_hit = True
 
                 if not tt_hit:
@@ -363,7 +363,8 @@ class MCTS:
                     # TT 写入
                     if self.tt is not None:
                         best_idx = int(policy.argmax())
-                        self.tt.store(key, depth=1, value=value_scalar, flag=TT_EXACT, best_move=None)
+                        best_move = index_to_move(best_idx)
+                        self.tt.store(key, depth=1, value=value_scalar, flag=TT_EXACT, best_move=best_move)
                 if not tt_hit:
                     for move in legal:
                         idx = move_to_index(move)
@@ -484,8 +485,11 @@ class UCIEngine:
 
         self._collector = BatchCollectorNB(self.net, self.device, max_batch=256)
         self._collector.start()
+        # 共享置换表（所有线程共用）
+        self._tt = TranspositionTable(size_mb=256)
         self.mcts = MCTS(self.net, num_simulations=num_simulations, device=device,
-                          num_threads=num_threads, batch_collector=self._collector)
+                          num_threads=num_threads, batch_collector=self._collector,
+                          tt=self._tt)
         self.current_state: Optional[BoardState] = None
 
         self.multipv: int = 1
