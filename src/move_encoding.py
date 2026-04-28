@@ -103,6 +103,22 @@ CASTLE_BQ = 'BQ'
 
 
 # =============================================================================
+# 坐标转换: BoardState ↔ python-chess
+# BoardState: row 0 = rank 8 (top), row 7 = rank 1 (bottom)
+# python-chess: row 0 = rank 1 (bottom), row 7 = rank 8 (top)
+def _boardstate_to_pc(sq: int) -> int:
+    """将 BoardState 方块编号转换为 python-chess 方块编号"""
+    row, col = sq // 8, sq % 8
+    pc_row = 7 - row
+    return pc_row * 8 + col
+
+def _pc_to_boardstate(sq: int) -> int:
+    """将 python-chess 方块编号转换为 BoardState 方块编号"""
+    row, col = sq // 8, sq % 8
+    bs_row = 7 - row
+    return bs_row * 8 + col
+
+
 # 预计算 canonical 着法字典（10000 局随机对局采样，seed=42）
 # 缓存到文件避免每次 import 重新计算
 # =============================================================================
@@ -149,7 +165,10 @@ def _generate_canonical_moves() -> List[Move]:
                 else:
                     extra = None
 
-                all_moves.add(Move(from_sq, to_sq, extra))
+                # 转换 python-chess 坐标到 BoardState 坐标
+                bs_from = _pc_to_boardstate(from_sq)
+                bs_to = _pc_to_boardstate(to_sq)
+                all_moves.add(Move(bs_from, bs_to, extra))
 
             # 推进游戏（board.push 在所有编码之后）
             if not board.is_game_over():
@@ -196,6 +215,16 @@ for idx, m in enumerate(CANONICAL_MOVES):
 
 
 # =============================================================================
+# 坐标转换: BoardState → python-chess
+# BoardState: row 0 = rank 8, row 7 = rank 1
+# python-chess: row 0 = rank 1, row 7 = rank 8
+def _pc_to_boardstate(sq: int) -> int:
+    """将 python-chess 方块编号转换为 BoardState 方块编号"""
+    row, col = sq // 8, sq % 8
+    bs_row = 7 - row
+    return bs_row * 8 + col
+
+
 # 核心编码函数
 # =============================================================================
 def move_to_index(move, state=None) -> int:
@@ -209,16 +238,11 @@ def move_to_index(move, state=None) -> int:
     Returns:
         0-NUM_MOVES-1 的策略索引，非法着法返回 -1
     """
-    # 将 move 转换为 tuple 键
+    # 将 move 转换为 tuple 键（CANONICAL_MOVES 使用 BoardState 坐标）
     if isinstance(move, Move):
         key = move.to_tuple()
     elif isinstance(move, tuple):
-        if len(move) == 2:
-            key = move
-        elif len(move) == 3:
-            key = move
-        else:
-            return -1
+        key = move
     else:
         return -1
 
@@ -234,7 +258,7 @@ def index_to_move(index: int, state=None) -> Optional[Move]:
         state: BoardState（当前未使用）
 
     Returns:
-        Move 对象，非法索引返回 None
+        Move 对象（使用 BoardState 坐标），非法索引返回 None
     """
     if 0 <= index < NUM_MOVES:
         return CANONICAL_MOVES[index]
@@ -336,17 +360,26 @@ def verify_encoding():
             promo = m.promotion
             is_ep = board.is_en_passant(m)
 
-            # 检测 castling: distinguish by from_square (4=white e1, 60=black e8)
-            if from_sq == 4:
-                our_move = Move(from_sq, to_sq, CASTLE_WK if to_sq == 6 else CASTLE_WQ)
-            else:
-                our_move = Move(from_sq, to_sq, CASTLE_BK if to_sq == 62 else CASTLE_BQ)
+            # 检测 castling: only assign castling extra for actual castling moves
+            if from_sq == 4 and to_sq == 6:
+                extra = CASTLE_WK
+            elif from_sq == 4 and to_sq == 2:
+                extra = CASTLE_WQ
+            elif from_sq == 60 and to_sq == 62:
+                extra = CASTLE_BK
+            elif from_sq == 60 and to_sq == 58:
+                extra = CASTLE_BQ
             elif is_ep:
-                our_move = Move(from_sq, to_sq, -1)
+                extra = -1
             elif promo:
-                our_move = Move(from_sq, to_sq, promo)
+                extra = promo
             else:
-                our_move = Move(from_sq, to_sq)
+                extra = None
+            
+            # 转换 python-chess 坐标到 BoardState 坐标
+            bs_from = _pc_to_boardstate(from_sq)
+            bs_to = _pc_to_boardstate(to_sq)
+            our_move = Move(bs_from, bs_to, extra)
 
             idx = move_to_index(our_move)
             if idx < 0 or idx >= NUM_MOVES:
