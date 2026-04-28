@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from src.network_pytorch import ChessNet, board_to_tensor
 from src.chess_types import BoardState, Move, STARTING_FEN
 from src.move_encoding import move_to_index
+from src.transposition_table import TranspositionTable, TT_EXACT
 
 NUM_SIMS_PER_BATCH = 16
 
@@ -211,12 +212,14 @@ class MCTS:
     """MCTS 搜索器（批量推理 + 多线程并行搜索）"""
 
     def __init__(self, network, num_simulations: int = 100, device: str = 'cpu',
-                 num_threads: int = 1, batch_collector: Optional[BatchCollectorNB] = None):
+                 num_threads: int = 1, batch_collector: Optional[BatchCollectorNB] = None,
+                 tt: Optional[TranspositionTable] = None):
         self.network = network
         self.network.eval()
         self.num_simulations = num_simulations
         self.device = device
         self.num_threads = num_threads
+        self.tt = tt
         self.root: Optional[MCTSNode] = None
         self._stop_flag = False
         self._mcts_id = id(self)
@@ -229,10 +232,8 @@ class MCTS:
         self._collector.start()
 
     @staticmethod
-    def _state_key(state: BoardState) -> str:
-        parts = [str(int(state.board[r][c])) for r in range(8) for c in range(8)]
-        parts.append('w' if state.side_to_move else 'b')
-        return ','.join(parts)
+    def _state_key(state: BoardState) -> int:
+        return state.zobrist_key
 
     def search(self, state: BoardState,
                max_depth: Optional[int] = None,
@@ -325,36 +326,59 @@ class MCTS:
                     self._backup(current, val)
                     return depth + 1
 
-                # 注册到批量收集器（非阻塞）
-                added = self._collector.add(self._mcts_id, current.state, legal)
-                if not added:
-                    # 节点已在队列中，跳过
-                    return depth + 1
+                key = current.state.zobrist_key
 
-                # 非阻塞尝试获取结果
-                result = self._collector.get_result_noblock(self._mcts_id, current.state)
-                if result is not None:
-                    policy, value_scalar = result
-                else:
-                    # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
-                    result = self._collector.wait_result(self._mcts_id, current.state, timeout=2.0)
-                    if result is None:
-                        # 超时：自己直接评估（降级）
-                        with torch.no_grad():
-                            t = board_to_tensor(current.state).unsqueeze(0).to(self.device)
-                            pol, val = self.network(t)
-                        policy = torch.softmax(pol[0], dim=0).cpu().numpy()
-                        value_scalar = float(val[0, 0].cpu().item())
-                    else:
+                # TT 查找
+                tt_hit = False
+                if self.tt is not None:
+                    tt_result = self.tt.probe(key, depth=1)
+                    if tt_result is not None:
+                        value_scalar, _ = tt_result
+                        tt_hit = True
+
+                if not tt_hit:
+                    # 注册到批量收集器（非阻塞）
+                    added = self._collector.add(self._mcts_id, current.state, legal)
+                    if not added:
+                        # 节点已在队列中，跳过
+                        return depth + 1
+
+                    # 非阻塞尝试获取结果
+                    result = self._collector.get_result_noblock(self._mcts_id, current.state)
+                    if result is not None:
                         policy, value_scalar = result
+                    else:
+                        # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
+                        result = self._collector.wait_result(self._mcts_id, current.state, timeout=2.0)
+                        if result is None:
+                            # 超时：自己直接评估（降级）
+                            with torch.no_grad():
+                                t = board_to_tensor(current.state).unsqueeze(0).to(self.device)
+                                pol, val = self.network(t)
+                            policy = torch.softmax(pol[0], dim=0).cpu().numpy()
+                            value_scalar = float(val[0, 0].cpu().item())
+                        else:
+                            policy, value_scalar = result
 
-                # 创建子节点
-                for move in legal:
-                    idx = move_to_index(move)
-                    prior = float(policy[idx]) if idx < len(policy) else 1e-8
-                    child_state = current.state.make_move(move)
-                    child = MCTSNode(child_state, parent=current, move=move, prior=prior)
-                    current.children[move] = child
+                    # TT 写入
+                    if self.tt is not None:
+                        best_idx = int(policy.argmax())
+                        self.tt.store(key, depth=1, value=value_scalar, flag=TT_EXACT, best_move=None)
+                if not tt_hit:
+                    for move in legal:
+                        idx = move_to_index(move)
+                        prior = float(policy[idx]) if idx < len(policy) else 1e-8
+                        child_state = current.state.make_move(move)
+                        child = MCTSNode(child_state, parent=current, move=move, prior=prior)
+                        current.children[move] = child
+                else:
+                    # TT 命中但仍需展开树以支持后续搜索
+                    for move in legal:
+                        child_state = current.state.make_move(move)
+                        child = MCTSNode(child_state, parent=current, move=move, prior=0.0)
+                        current.children[move] = child
+                    # 用 TT value 初始化
+                    policy = None
 
                 current.expanded = True
                 current.visit_count += 1

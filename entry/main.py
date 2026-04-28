@@ -95,8 +95,13 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     net.eval()
     print("Model loaded.")
 
-    # 创建共享的批量收集器（非阻塞 GPU 评估）
+    # 创建共享的置换表和批量收集器
     from src.uci_engine import BatchCollectorNB, MCTS as MCTS_PT
+    from src.transposition_table import TranspositionTable
+    
+    # 共享置换表（256MB, 约 4M entries）
+    tt = TranspositionTable(size_mb=256)
+    # 共享批量收集器（非阻塞 GPU 评估）
     collector = BatchCollectorNB(net, device, max_batch=256)
     collector.start()
 
@@ -117,11 +122,11 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
             mcts_instance.search(state)
         mcts_instance.stop()
 
-    # 启动 N 个搜索线程，每线程独立 MCTS，共享 collector
-    print(f"启动 {num_threads} 个并行搜索线程 (共享 BatchCollectorNB, 每树 {num_sims} 次模拟)...")
+    # 启动 N 个搜索线程，每线程独立 MCTS，共享 collector + TT
+    print(f"启动 {num_threads} 个并行搜索线程 (共享 BatchCollectorNB + TT, 每树 {num_sims} 次模拟)...")
     for i in range(num_threads):
         mcts = MCTS_PT(net, num_simulations=num_sims, device=device,
-                        batch_collector=collector)
+                        batch_collector=collector, tt=tt)
         thread_mcts.append(mcts)
         t = threading.Thread(target=search_worker, args=(mcts,), daemon=True)
         threads.append(t)

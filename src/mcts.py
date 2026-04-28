@@ -8,6 +8,7 @@ import math
 
 from src.chess_types import BoardState, Move, Piece
 from src.network import board_to_stanley, move_to_index, index_to_move, NUM_MOVES, ChessNet
+from src.transposition_table import TranspositionTable, TT_EXACT
 
 # MCTS 超参数
 PUCT_C1 = 1.25  # PUCT 常数，控制探索
@@ -72,22 +73,19 @@ class MCTS:
     - c_puct: 探索常数
     """
     
-    def __init__(self, network, num_simulations: int = DEFAULT_NUM_SIMULATIONS, max_depth: int = DEFAULT_MAX_DEPTH):
+    def __init__(self, network, num_simulations: int = DEFAULT_NUM_SIMULATIONS, max_depth: int = DEFAULT_MAX_DEPTH,
+                 tt: Optional[TranspositionTable] = None):
         self.network = network
         self.num_simulations = num_simulations
         self.max_depth = max_depth
+        self.tt = tt  # 置换表（共享时多个 MCTS 共用）
         self.root: Optional[MCTSNode] = None
-        self._cache: Dict[str, MCTSNode] = {}  # 用于去重的缓存
+        self._cache: Dict[str, int] = {}  # zobrist_key -> node id（去重）
+        self._node_counter = 0
         
-    def _get_state_key(self, state: BoardState) -> str:
-        """生成状态的唯一键"""
-        # 简单的状态编码
-        parts = []
-        for r in range(8):
-            for c in range(8):
-                parts.append(str(int(state.board[r][c])))
-        parts.append('w' if state.side_to_move else 'b')
-        return ','.join(parts)
+    def _get_state_key(self, state: BoardState) -> int:
+        """用 Zobrist key 做状态唯一键"""
+        return state.zobrist_key
         
     def search(self, state: BoardState) -> Tuple[Move, float, List[Tuple[Move, float]]]:
         """
@@ -157,6 +155,29 @@ class MCTS:
         if len(legal_moves) == 0:
             # 无合法着法，游戏结束
             return self._get_terminal_value(node.state)
+        
+        # TT 查找（优先复用已知结果）
+        key = node.state.zobrist_key
+        best_move_for_tt = None
+        if self.tt is not None:
+            result = self.tt.probe(key, depth=1)
+            if result is not None:
+                value_from_tt, best_move_for_tt = result
+                node.visit_count += 1
+                node.value_sum += value_from_tt
+                # 仍然展开节点（用于后续搜索），但直接用 TT 的 value
+                state_planes = board_to_stanley(node.state)[np.newaxis, ...]
+                policy, value = self.network(state_planes, training=False)
+                policy = policy[0].numpy() if hasattr(policy, 'numpy') else policy[0]
+                value = value[0].numpy() if hasattr(value, 'numpy') else value[0]
+                value_scalar = float(value.flatten()[0]) if hasattr(value, 'flatten') else float(value)
+                for move in legal_moves:
+                    move_idx = move_to_index(move, node.state)
+                    prior = policy[move_idx] if move_idx < len(policy) else 0.0
+                    new_state = node.state.make_move(move)
+                    child = MCTSNode(new_state, parent=node, move=move, prior=prior)
+                    node.children[move] = child
+                return value_scalar
             
         # 神经网络评估
         state_planes = board_to_stanley(node.state)[np.newaxis, ...]  # 添加 batch 维度
@@ -165,6 +186,12 @@ class MCTS:
         # 转换为 numpy
         policy = policy[0].numpy() if hasattr(policy, 'numpy') else policy[0]
         value = value[0].numpy() if hasattr(value, 'numpy') else value[0]
+        
+        # 找最佳着法（用于 TT）
+        best_move_for_tt = None
+        if len(policy) > 0:
+            best_idx = int(policy.argmax())
+            best_move_for_tt = index_to_move(best_idx, node.state)
         
         # 创建子节点
         for move in legal_moves:
@@ -180,6 +207,11 @@ class MCTS:
         # 处理 value 可能是 numpy 数组的情况
         value_scalar = float(value.flatten()[0]) if hasattr(value, 'flatten') else float(value)
         node.value_sum += value_scalar
+        
+        # TT 写入
+        if self.tt is not None:
+            self.tt.store(key, depth=1, value=value_scalar,
+                         flag=TT_EXACT, best_move=best_move_for_tt)
         
         return value_scalar
         
