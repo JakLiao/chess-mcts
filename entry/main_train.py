@@ -128,7 +128,7 @@ def main():
         
         # 优先使用并行 self-play（--workers=0 禁用）
         if args.workers > 0:
-            from src.self_play_parallel import generate_parallel_games
+            from src.self_play import generate_parallel_games
             print(f"\nGenerating 5 test games with {args.sims} simulations "
                   f"using {args.workers} workers...")
             game_data, stats = generate_parallel_games(
