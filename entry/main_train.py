@@ -9,7 +9,7 @@
     python -m entry.main_train --sims 100           # MCTS 模拟次数
     python -m entry.main_train --resume             # 从最新检查点恢复
     python -m entry.main_train --test               # 测试模式 (生成少量数据)
-    python -m entry.main_train --workers 8          # 并行 self-play worker 数量
+    python -m entry.main_train --workers 16          # 并行 self-play worker 数量
 """
 import argparse
 import os
@@ -35,11 +35,11 @@ def parse_args():
                         help='训练批量大小 (default: 512)')
     parser.add_argument('--lr', type=float, default=0.001,
                         help='学习率 (default: 0.001)')
-    parser.add_argument('--workers', type=int, default=12,
+    parser.add_argument('--workers', type=int, default=16,
                         help='Self-play 并行 worker 数量 (default: 12, 0=禁用并行)')
     
     # 模型参数
-    parser.add_argument('--channels', type=int, default=128,
+    parser.add_argument('--channels', type=int, default=168,
                         help='网络中间通道数 (default: 128)')
     parser.add_argument('--blocks', type=int, default=8,
                         help='残差块数量 (default: 8)')
