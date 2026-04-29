@@ -494,7 +494,7 @@ class MCTS:
 # ---------------------------------------------------------------------------
 
 class UCIEngine:
-    def __init__(self, model_path: str, num_simulations: int = 100, device: str = None,
+    def __init__(self, model_path: str, num_simulations: int = 100000, device: str = None,
                  num_threads: int = 1):
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -891,7 +891,7 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
 def main():
     parser = argparse.ArgumentParser(description='ChessMCTS UCI Engine')
     parser.add_argument('--model', type=str, default='models/model_latest.pt')
-    parser.add_argument('--sims', type=int, default=100)
+    parser.add_argument('--sims', type=int, default=100000)
     parser.add_argument('--device', type=str, default=None)
     parser.add_argument('--threads', type=int, default=1,
                         help='Number of parallel search threads')
