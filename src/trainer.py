@@ -13,6 +13,7 @@ from torch.utils.data import Dataset, DataLoader
 import numpy as np
 import os
 import time
+import math
 from typing import List, Dict, Tuple, Optional
 
 from src.network_pytorch import ChessNet, NUM_MOVES
@@ -63,8 +64,15 @@ class Trainer:
         # 优化器
         self.optimizer = optim.Adam(net.parameters(), lr=lr)
         
-        # 学习率调度
-        self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=100, gamma=0.9)
+        # 学习率调度: Cosine annealing with warmup (3 epochs)
+        warmup_epochs = 3
+        def lr_lambda(epoch):
+            if epoch < warmup_epochs:
+                return (epoch + 1) / warmup_epochs
+            else:
+                progress = (epoch - warmup_epochs) / max(1, 100 - warmup_epochs)
+                return 0.5 * (1 + math.cos(math.pi * progress))
+        self.scheduler = optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda)
         
         # 创建模型目录
         os.makedirs(model_dir, exist_ok=True)
@@ -97,8 +105,10 @@ class Trainer:
         # 策略损失 (交叉熵)
         policy_loss = -torch.sum(target_policies * torch.log(pred_policies + 1e-8)) / states.size(0)
         
-        # 价值损失 (MSE)
-        value_loss = torch.mean((pred_values - target_values) ** 2)
+        # 价值损失 (MSE) with Label Smoothing
+        # Label smoothing: 1.0 → 0.95, -1.0 → -0.95, 0.0 → 0.05
+        smoothed_target = target_values * 0.9 + 0.05 * torch.sign(target_values).clamp(min=0)
+        value_loss = torch.mean((pred_values - smoothed_target) ** 2)
         
         # 总损失
         total_loss = policy_loss + value_loss
@@ -282,7 +292,19 @@ def train(
         训练好的网络
     """
     trainer = Trainer(net, device, lr=lr, batch_size=batch_size, model_dir=model_dir)
-    
+
+    # 预训练（如果有监督数据）
+    pretrain_path = "/mnt/f/chess_data/lichess_games.pgn"
+    if os.path.exists(pretrain_path):
+        print(f"\n[0/3] Loading supervised data from {pretrain_path}...")
+        from src.pretrain_data import load_pgn_games
+        supervised_data = load_pgn_games(pretrain_path, max_games=10000, max_moves_per_game=20)
+        print(f"  Loaded {len(supervised_data)} samples")
+        print(f"  Pretraining (5 epochs)...")
+        trainer.pretrain_from_supervised_data(supervised_data, epochs=5, lr=0.002, verbose=True)
+    else:
+        print(f"\n[0/3] No supervised data found at {pretrain_path}, skipping pretrain")
+
     for iteration in range(1, iterations + 1):
         iter_start = time.time()
         

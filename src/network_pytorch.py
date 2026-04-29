@@ -21,7 +21,7 @@ BOARD_SIZE = 8
 
 # 残差块数 (AlphaZero 使用 19 个，这里用 8 个作为平衡)
 NUM_RESIDUAL_BLOCKS = 8
-HIDDEN_CHANNELS = 128
+HIDDEN_CHANNELS = 192
 
 
 class ConvBlock(nn.Module):

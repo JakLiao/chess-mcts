@@ -33,7 +33,7 @@ from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from src.chess_types import BoardState, Move
+from src.chess_types import BoardState, Move, Piece
 from src.move_encoding import move_to_index
 from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
 
@@ -688,6 +688,135 @@ def print_statistics(samples: List[Dict]) -> None:
     print(f"  Value=+1.0:      {sum(1 for v in values if v > 0)}")
     print(f"  Value=0.0:      {sum(1 for v in values if v == 0)}")
     print(f"  Value=-1.0:     {sum(1 for v in values if v < 0)}")
+
+
+# =============================================================================
+# PGN 格式人类对局加载
+# =============================================================================
+
+import chess
+import chess.pgn
+
+
+def _chess_board_to_state(chess_board: chess.Board):
+    """将 python-chess Board 转换为 BoardState"""
+    from src.chess_types import BoardState
+
+    board = [[Piece.EMPTY for _ in range(8)] for _ in range(8)]
+
+    for square in chess.SQUARES:
+        piece = chess_board.piece_at(square)
+        if piece:
+            row = 7 - chess.square_rank(square)
+            col = chess.square_file(square)
+
+            pt = type(piece)
+            color = piece.color
+
+            if pt == chess.PAWN:
+                p = Piece.W_PAWN if color == chess.WHITE else Piece.B_PAWN
+            elif pt == chess.KNIGHT:
+                p = Piece.W_KNIGHT if color == chess.WHITE else Piece.B_KNIGHT
+            elif pt == chess.BISHOP:
+                p = Piece.W_BISHOP if color == chess.WHITE else Piece.B_BISHOP
+            elif pt == chess.ROOK:
+                p = Piece.W_ROOK if color == chess.WHITE else Piece.B_ROOK
+            elif pt == chess.QUEEN:
+                p = Piece.W_QUEEN if color == chess.WHITE else Piece.B_QUEEN
+            elif pt == chess.KING:
+                p = Piece.W_KING if color == chess.WHITE else Piece.B_KING
+            else:
+                p = Piece.EMPTY
+
+            board[row][col] = p
+
+    castling = [
+        chess_board.has_kingside_castling_rights(chess.WHITE),
+        chess_board.has_queenside_castling_rights(chess.WHITE),
+        chess_board.has_kingside_castling_rights(chess.BLACK),
+        chess_board.has_queenside_castling_rights(chess.BLACK),
+    ]
+
+    en_passant = None
+    if chess_board.has_en_passant_rights():
+        pass_sq = chess_board.ep_square
+        if pass_sq is not None:
+            en_passant = (7 - chess.square_rank(pass_sq), chess.square_file(pass_sq))
+
+    state = BoardState(board=board)
+    state.castling_rights = tuple(castling)
+    state.en_passant_square = en_passant
+
+    return state
+
+
+def load_pgn_games(pgn_path: str, max_games: int = 10000, max_moves_per_game: int = 20) -> List[Dict]:
+    """
+    加载 PGN 文件，转换为训练格式
+
+    Args:
+        pgn_path: PGN 文件路径
+        max_games: 最多加载多少局
+        max_moves_per_game: 每局最多取前多少步
+
+    Returns:
+        List[Dict]: [{'state': np.ndarray, 'policy': np.ndarray, 'value': float}, ...]
+    """
+    games = []
+    count = 0
+
+    print(f"Loading PGN from {pgn_path}...")
+
+    if not os.path.exists(pgn_path):
+        print(f"WARNING: {pgn_path} not found, returning empty list")
+        return games
+
+    with open(pgn_path, encoding='utf-8', errors='replace') as f:
+        while count < max_games:
+            game = chess.pgn.read_game(f)
+            if game is None:
+                break
+
+            result = game.headers.get('Result', '*')
+            if result == '1-0':
+                game_value = 1.0
+            elif result == '0-1':
+                game_value = -1.0
+            else:
+                game_value = 0.0
+
+            board = chess.Board()
+            move_count = 0
+
+            for node in game.mainline():
+                if move_count >= max_moves_per_game:
+                    break
+
+                move = node.move
+                if move is None:
+                    continue
+
+                state = _chess_board_to_state(board)
+                state_tensor = board_to_tensor(state).numpy()
+
+                # 均匀策略（PGN 没有着法概率）
+                policy = np.ones(NUM_MOVES, dtype=np.float32) / NUM_MOVES
+
+                games.append({
+                    'state': state_tensor,
+                    'policy': policy,
+                    'value': game_value
+                })
+
+                board.push(move)
+                move_count += 1
+
+            count += 1
+            if count % 1000 == 0 and count > 0:
+                print(f"  Loaded {count} games...")
+
+    print(f"Total: {len(games)} samples from {count} games")
+    return games
 
 
 if __name__ == "__main__":
