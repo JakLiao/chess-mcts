@@ -293,9 +293,31 @@ def train(
     """
     trainer = Trainer(net, device, lr=lr, batch_size=batch_size, model_dir=model_dir)
 
-    # 预训练（如果有监督数据）
+    # 预训练：优先用 Broadcast PGN（高质量赛事数据），fallback 到普通 PGN
+    broadcast_files = [
+        "/mnt/f/chess_data/lichess_db_broadcast_2026-03.pgn.zst",
+        "/mnt/f/chess_data/lichess_db_broadcast_2026-02.pgn.zst",
+        "/mnt/f/chess_data/lichess_db_broadcast_2026-01.pgn.zst",
+    ]
+    available_broadcast = [f for f in broadcast_files if os.path.exists(f)]
+    
     pretrain_path = "/mnt/f/chess_data/lichess_games.pgn"
-    if os.path.exists(pretrain_path):
+    use_broadcast = len(available_broadcast) > 0
+    
+    if use_broadcast:
+        print(f"\n[0/3] Loading supervised data from {len(available_broadcast)} Broadcast file(s)...")
+        from src.pretrain_data import load_broadcast_pgn
+        all_supervised = []
+        for bf in available_broadcast:
+            print(f"  Loading {os.path.basename(bf)}...")
+            data = load_broadcast_pgn(bf, max_games=50000, min_elo=2000, max_moves_per_game=25)
+            print(f"    -> {len(data)} samples")
+            all_supervised.extend(data)
+        supervised_data = all_supervised
+        print(f"  Total: {len(supervised_data)} supervised samples")
+        print(f"  Pretraining (5 epochs)...")
+        trainer.pretrain_from_supervised_data(supervised_data, epochs=5, lr=0.002, verbose=True)
+    elif os.path.exists(pretrain_path):
         print(f"\n[0/3] Loading supervised data from {pretrain_path}...")
         from src.pretrain_data import load_pgn_games
         supervised_data = load_pgn_games(pretrain_path, max_games=10000, max_moves_per_game=20)
@@ -303,7 +325,7 @@ def train(
         print(f"  Pretraining (5 epochs)...")
         trainer.pretrain_from_supervised_data(supervised_data, epochs=5, lr=0.002, verbose=True)
     else:
-        print(f"\n[0/3] No supervised data found at {pretrain_path}, skipping pretrain")
+        print(f"\n[0/3] No supervised data found, skipping pretrain")
 
     for iteration in range(1, iterations + 1):
         iter_start = time.time()

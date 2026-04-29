@@ -737,16 +737,18 @@ def _chess_board_to_state(chess_board: chess.Board):
         chess_board.has_queenside_castling_rights(chess.BLACK),
     ]
 
-    en_passant = None
-    # Check en passant rights: ep_square is not None means en passant is legal
+    # Convert en passant square to integer (column 0-7, or None)
+    # This matches the format expected by board_to_tensor (col % 8)
     pass_sq = chess_board.ep_square
     if pass_sq is not None:
-        en_passant = (7 - chess.square_rank(pass_sq), chess.square_file(pass_sq))
+        en_passant_int = chess.square_file(pass_sq)  # 0-7 column
+    else:
+        en_passant_int = None
 
     state = BoardState()
     state.board = board
     state.castling_rights = tuple(castling)
-    state.en_passant_square = en_passant
+    state.en_passant_square = en_passant_int
 
     return state
 
