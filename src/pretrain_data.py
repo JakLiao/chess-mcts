@@ -738,12 +738,13 @@ def _chess_board_to_state(chess_board: chess.Board):
     ]
 
     en_passant = None
-    if chess_board.has_en_passant_rights():
-        pass_sq = chess_board.ep_square
-        if pass_sq is not None:
-            en_passant = (7 - chess.square_rank(pass_sq), chess.square_file(pass_sq))
+    # Check en passant rights: ep_square is not None means en passant is legal
+    pass_sq = chess_board.ep_square
+    if pass_sq is not None:
+        en_passant = (7 - chess.square_rank(pass_sq), chess.square_file(pass_sq))
 
-    state = BoardState(board=board)
+    state = BoardState()
+    state.board = board
     state.castling_rights = tuple(castling)
     state.en_passant_square = en_passant
 
@@ -818,6 +819,271 @@ def load_pgn_games(pgn_path: str, max_games: int = 10000, max_moves_per_game: in
     print(f"Total: {len(games)} samples from {count} games")
     return games
 
+
+# =============================================================================
+# Lichess Broadcasts PGN 加载
+# =============================================================================
+
+import re
+import math
+import subprocess
+import tempfile
+
+
+# 评估提取正则
+_EVAL_PATTERN = re.compile(r'\[%eval ([^\]]+)\]')
+
+
+def _eval_to_value(eval_str: str) -> float:
+    """
+    将 Lichess 评估字符串转为 [-1, 1] 局面价值
+
+    Args:
+        eval_str: 评估字符串，如 "0.17", "2.35", "-1.05", "#-4", "#4"
+
+    Returns:
+        float: 局面价值，+1.0 表示白优，-1.0 表示黑优
+    """
+    eval_str = eval_str.strip()
+
+    if eval_str.startswith('#'):
+        # 杀棋评估: #-N 表示白方 N 步杀，#N 表示黑方 N 步杀
+        mate_in = int(eval_str[1:])
+        # 步数越少价值越高，最大值 1.0
+        # 白方杀棋为正，黑方杀棋为负
+        sign = 1.0 if mate_in < 0 else -1.0
+        return sign * (1.0 - abs(mate_in) / 100.0)
+    else:
+        # 兵值评估，100cp ≈ 1兵
+        cp = float(eval_str)
+        # tanh 压缩到 [-1, 1]，100cp ≈ 0.76
+        return math.tanh(cp / 100.0)
+
+
+def load_broadcast_pgn(
+    pgn_path: str,
+    max_games: int = 50000,
+    min_elo: int = 2000,
+    max_moves_per_game: int = 30,
+) -> List[Dict]:
+    """
+    加载 Lichess Broadcasts PGN 数据
+
+    支持压缩格式 (.pgn.zst)，自动检测并流式解压。
+
+    数据格式 (Broadcasts PGN 特有):
+    - 内嵌评估: 1. d4 { [%eval 0.17] [%clk 1:30:50] }
+    - 评估格式: [%eval 2.35] (白优 2.35 兵), [%eval #-4] (白 4 步杀)
+    - 玩家信息: [WhiteElo "2469"], [BlackElo "1885"]
+    - 结果: 1-0 (白胜), 0-1 (黑胜), 1/2-1/2 (平局)
+
+    Args:
+        pgn_path: PGN 或 .pgn.zst 文件路径（自动检测后缀）
+        max_games: 最多加载多少局
+        min_elo: 最低 ELO 筛选（只保留 ELO >= min_elo 的对局）
+        max_moves_per_game: 每局最多取前多少步
+
+    Returns:
+        List[Dict]: 训练样本列表，格式:
+            {
+                'state': np.ndarray,  # [18, 8, 8] 斯坦利表示法
+                'policy': np.ndarray,  # [NUM_MOVES] 均匀分布
+                'value': float,       # [-1, 1] 局面评估
+                'elo': int,           # 对局平均 ELO
+            }
+    """
+    samples: List[Dict] = []
+
+    path_obj = Path(pgn_path)
+    if not path_obj.exists():
+        # 尝试加上 .zst 后缀
+        zst_path = Path(pgn_path + '.zst')
+        if zst_path.exists():
+            path_obj = zst_path
+        else:
+            print(f"[load_broadcast_pgn] File not found: {pgn_path} or {zst_path}")
+            return samples
+
+    is_zst = str(path_obj).endswith('.zst')
+
+    print(f"[load_broadcast_pgn] Loading from {path_obj} (zst={is_zst}, max_games={max_games}, min_elo={min_elo})")
+
+    # 打开文件（压缩或普通）
+    try:
+        import io as _io
+
+        if is_zst:
+            # 尝试 zstdcat 或 pzstd
+            import shutil as _shutil
+            if _shutil.which('zstdcat'):
+                zstd_cmd = 'zstdcat'
+            elif _shutil.which('pzstd'):
+                zstd_cmd = 'pzstd -dc'
+            else:
+                # 降级到 python 的 zstandard
+                try:
+                    import zstandard as _zstd
+                    print("[load_broadcast_pgn] Using python-zstandard (slower)")
+                    with open(path_obj, 'rb') as f:
+                        dctx = _zstd.ZstdDecompressor()
+                        pgn_io = _io.TextIOWrapper(
+                            dctx.stream_reader(f), encoding='utf-8', errors='replace'
+                        )
+                        _stream_pgn(
+                            pgn_io, samples, max_games, min_elo, max_moves_per_game
+                        )
+                    return samples
+                except ImportError:
+                    print("[load_broadcast_pgn] ERROR: No zstd decompressor found.")
+                    print("  Install: apt install zstd (Linux) or brew install zstd (macOS)")
+                    print("  Or: pip install zstandard")
+                    return samples
+
+            proc = subprocess.Popen(
+                zstd_cmd.split() + [str(path_obj)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            pgn_io = _io.TextIOWrapper(
+                proc.stdout, encoding='utf-8', errors='replace'
+            )
+        else:
+            pgn_io = open(path_obj, 'r', encoding='utf-8', errors='replace')
+
+        try:
+            _stream_pgn(pgn_io, samples, max_games, min_elo, max_moves_per_game)
+        finally:
+            # 确保清理资源
+            try:
+                pgn_io.close()
+            except Exception:
+                pass
+            if is_zst:
+                # 终止子进程
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    except Exception as e:
+        print(f"[load_broadcast_pgn] Error: {e}")
+        return samples
+
+    print(f"[load_broadcast_pgn] Loaded {len(samples)} samples from {path_obj}")
+    return samples
+
+
+def _stream_pgn(
+    pgn_io,
+    samples: List[Dict],
+    max_games: int,
+    min_elo: int,
+    max_moves_per_game: int,
+) -> None:
+    """
+    流式解析 PGN，填充 samples 列表
+
+    Args:
+        pgn_io: 文件对象（文本模式）
+        samples: 输出列表（就地修改）
+        max_games: 最多加载多少局
+        min_elo: 最低 ELO
+        max_moves_per_game: 每局最多取前多少步
+    """
+    # 用 chess.pgn 解析
+    game_count = 0
+    sample_count = 0
+
+    while game_count < max_games:
+        try:
+            game = chess.pgn.read_game(pgn_io)
+        except Exception as e:
+            # 跳过格式错误的游戏，继续读下一行
+            # 但这可能会卡住，因为不知道要跳过多少内容
+            # 简单策略：遇到错误就停止
+            break
+        if game is None:
+            break
+
+        # 提取 ELO
+        try:
+            white_elo_str = game.headers.get('WhiteElo', '0')
+            black_elo_str = game.headers.get('BlackElo', '0')
+            white_elo = int(white_elo_str) if white_elo_str.isdigit() else 0
+            black_elo = int(black_elo_str) if black_elo_str.isdigit() else 0
+        except (ValueError, AttributeError):
+            white_elo = 0
+            black_elo = 0
+
+        # ELO 过滤
+        avg_elo = (white_elo + black_elo) // 2
+        if avg_elo < min_elo:
+            game_count += 1
+            continue
+
+        # 提取结果
+        result_str = game.headers.get('Result', '*')
+        if result_str == '1-0':
+            game_value = 1.0
+        elif result_str == '0-1':
+            game_value = -1.0
+        elif result_str == '1/2-1/2':
+            game_value = 0.0
+        else:
+            game_value = 0.0  # 未结束的对局视为平局
+
+        # 遍历每一步，提取评估
+        board = chess.Board()
+        move_count = 0
+
+        for node in game.mainline():
+            if move_count >= max_moves_per_game:
+                break
+
+            # 提取当前局面的评估（来自上一个节点的注释）
+            eval_value = 0.0
+            comment = node.comment if node.comment else ''
+            if comment:
+                eval_matches = _EVAL_PATTERN.findall(comment)
+                if eval_matches:
+                    # 取最后一个评估（最新）
+                    try:
+                        eval_value = _eval_to_value(eval_matches[-1])
+                    except (ValueError, IndexError):
+                        eval_value = 0.0
+
+            # 生成训练样本（当前局面，走出这步之前的评估）
+            state = _chess_board_to_state(board)
+            state_tensor = board_to_tensor(state).numpy()
+
+            # 均匀策略（Broadcasts PGN 没有着法概率）
+            policy = np.ones(NUM_MOVES, dtype=np.float32) / NUM_MOVES
+
+            samples.append({
+                'state': state_tensor,
+                'policy': policy,
+                'value': eval_value,
+                'elo': avg_elo,
+            })
+            sample_count += 1
+
+            # 推进局面
+            move = node.move
+            if move is None:
+                break
+            board.push(move)
+            move_count += 1
+
+        game_count += 1
+        if game_count % 5000 == 0 and game_count > 0:
+            print(f"  Processed {game_count} games, {sample_count} samples...")
+
+    print(f"  Finished: {game_count} games, {sample_count} samples")
+
+
+# ============================================================================
+# __main__
+# ============================================================================
 
 if __name__ == "__main__":
     import argparse
