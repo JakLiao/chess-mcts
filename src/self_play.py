@@ -239,11 +239,17 @@ class SelfPlayMCTS:
         import math
 
         if node.is_terminal():
-            return self._get_terminal_value(node.state)
+            # 终端节点：记录访问并返回终局价值
+            node.visit_count += 1
+            terminal_value = self._get_terminal_value(node.state)
+            node.value_sum += terminal_value
+            return terminal_value
 
         if not node.is_expanded():
-            # 这个节点应该在 Phase 2 被评估过了
-            # 返回 0.0（实际上不应该走到这里）
+            # 未展开节点：记录本次访问（后续由 Phase 2 评估扩展）
+            # 这确保了 PUCT 探索过的节点能积累 visit_count
+            node.visit_count += 1
+            node.value_sum += 0.0
             return 0.0
 
         move = self._puct_select(node)
@@ -271,7 +277,11 @@ class SelfPlayMCTS:
             prior = max(child.prior, 1e-8)
             q = child.value
             u = PUCT_C1 * prior * math.sqrt(log_parent) / (1 + child.visit_count)
-            score = q + u
+            # 打破平局：当 Q≈0 且 U≈0 时，所有 score 相同，加入随机扰动
+            # 避免 Python max() 永远取迭代器第一个导致的确定性着法选择
+            # 网络未训练时所有 prior 接近相等且很小，U 项也极小，
+            # 所以扰动需要足够大才能在 400 次模拟后产生明显差异
+            score = q + u + random.uniform(0, 1.0)
 
             if score > best_score:
                 best_score = score
