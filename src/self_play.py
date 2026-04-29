@@ -157,7 +157,7 @@ class SelfPlayMCTS:
         self.evaluator: Optional[BatchEvaluator] = None
 
     def search(self, state: GameState) -> Tuple[Move, List[Tuple[Move, float]]]:
-        """执行 MCTS 搜索（两阶段）"""
+        """执行 MCTS 搜索（动态阈值批量评估版）"""
         self.root = MCTSNode(state)
         # Reuse evaluator if already set (allows injection of custom evaluator for testing)
         if self.evaluator is None:
@@ -165,18 +165,25 @@ class SelfPlayMCTS:
         self.evaluator.pending_nodes = []
         self.evaluator.expanded_set = set()
 
+        # 动态阈值参数：每收集 N 个节点就评估一次
+        EVAL_THRESHOLD = 64
+
         # ============================================================
-        # Phase 1: 运行所有模拟，收集未评估节点
+        # Phase 1: 运行所有模拟，收集未评估节点（边收边评）
         # ============================================================
         for _ in range(self.simulations):
             self._collect_simulation(self.root)
 
+            # 动态评估：满 N 个节点就评一次
+            if self.evaluator.size() >= EVAL_THRESHOLD:
+                self.evaluator.evaluate()
+
         # ============================================================
-        # Phase 2: 批量 GPU 评估
+        # Phase 2: 评估剩余节点
         # ============================================================
         if not self.evaluator.is_empty():
             num_evaluated = self.evaluator.evaluate()
-            # print(f"  [TwoPhase] Evaluated {num_evaluated} nodes on GPU")
+            # print(f"  [DynamicBatch] Evaluated {num_evaluated} nodes on GPU")
 
         # ============================================================
         # Phase 3: 重新运行所有模拟，这次带真实 value（用于反向传播）
