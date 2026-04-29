@@ -137,6 +137,19 @@ class GameState:
         return f"GameState({self.board.side_to_move}, move={len(self.move_history)})"
 
 
+def _flip_piece_color(piece: Piece) -> Piece:
+    """
+    翻转棋子颜色：白→黑，黑→白，空子不变
+    Piece: W_PAWN=1~W_KING=6, B_PAWN=7~B_KING=12
+    """
+    if piece == Piece.EMPTY:
+        return piece
+    if piece.value <= 6:  # 白方
+        return Piece(piece.value + 6)
+    else:  # 黑方
+        return Piece(piece.value - 6)
+
+
 def mirror_board_state(state: BoardState) -> BoardState:
     """
     镜像翻转棋盘 (黑方面视角 -> 白方面视角)
@@ -149,7 +162,7 @@ def mirror_board_state(state: BoardState) -> BoardState:
     for r in range(8):
         for c in range(8):
             piece = state.board[7 - r][c]  # 行镜像
-            new_state.board[r][c] = piece
+            new_state.board[r][c] = _flip_piece_color(piece)  # 翻转棋子颜色
             
     # 换边
     new_state.side_to_move = not state.side_to_move
@@ -187,7 +200,8 @@ def mirror_move(move: Move) -> Move:
     new_to_sq = (7 - to_r) * 8 + to_c
     
     if promotion is not None:
-        return (new_from_sq, new_to_sq, promotion)
+        new_promo = _flip_piece_color(Piece(promotion))
+        return (new_from_sq, new_to_sq, new_promo.value)
     return (new_from_sq, new_to_sq)
 
 
