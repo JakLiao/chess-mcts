@@ -1,13 +1,13 @@
 #!/bin/bash
 cd ~/.openclaw/workspace-coding/chess-mcts-prototype
 export PYTHONPATH=.
-python3 -c "
+python3 -c '
 import torch
 from src.network_pytorch import ChessNet
 from src.trainer import train
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f'Device: {device}')
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Device: {device}")
 
 net = ChessNet().to(device)
 
@@ -21,4 +21,4 @@ train(
     checkpoint="auto",  # 自动从最新 checkpoint 恢复
     verbose=True
 )
-"
+'
