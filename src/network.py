@@ -166,7 +166,39 @@ def board_to_stanley(state: BoardState) -> np.ndarray:
     if state.en_passant_square is not None:
         col = state.en_passant_square % 8
         planes[17] = float(col) / 7.0  # 归一化到 [0, 1]
-        
+
+    # 平面 18: 轮到哪方走棋 (白先=1.0, 黑先=0.0)
+    # 注意: 镜像augmentation会翻转side_to_move，所以这里必须编码
+    # 这样MCTS才能区分"白方走棋的棋盘"和"黑方走棋的棋盘"
+    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    # 重新构建所有平面（数组大小变了）
+    for r in range(8):
+        for c in range(8):
+            piece = state.board[r][c]
+            if piece == Piece.EMPTY:
+                continue
+            if piece == Piece.W_PAWN: planes[0, r, c] = 1
+            elif piece == Piece.W_KNIGHT: planes[1, r, c] = 1
+            elif piece == Piece.W_BISHOP: planes[2, r, c] = 1
+            elif piece == Piece.W_ROOK: planes[3, r, c] = 1
+            elif piece == Piece.W_QUEEN: planes[4, r, c] = 1
+            elif piece == Piece.W_KING: planes[5, r, c] = 1
+            elif piece == Piece.B_PAWN: planes[6, r, c] = 1
+            elif piece == Piece.B_KNIGHT: planes[7, r, c] = 1
+            elif piece == Piece.B_BISHOP: planes[8, r, c] = 1
+            elif piece == Piece.B_ROOK: planes[9, r, c] = 1
+            elif piece == Piece.B_QUEEN: planes[10, r, c] = 1
+            elif piece == Piece.B_KING: planes[11, r, c] = 1
+    planes[12] = (np.sum(planes[:12], axis=0) > 0).astype(np.float32)
+    if state.castling_rights[0]: planes[13] = 1.0
+    if state.castling_rights[1]: planes[14] = 1.0
+    if state.castling_rights[2]: planes[15] = 1.0
+    if state.castling_rights[3]: planes[16] = 1.0
+    if state.en_passant_square is not None:
+        col = state.en_passant_square % 8
+        planes[17] = float(col) / 7.0
+    planes[18] = 1.0 if state.side_to_move else 0.0
+
     return planes
 
 
