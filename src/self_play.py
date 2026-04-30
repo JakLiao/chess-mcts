@@ -169,6 +169,31 @@ class SelfPlayMCTS:
         EVAL_THRESHOLD = 64
 
         # ============================================================
+        # AlphaZero 风格：根部加 Dirichlet 噪声打破自对弈对称性
+        # 0.3 * Dirichlet(0.3) 噪声叠加到网络先验上
+        # ============================================================
+        import numpy as np
+        np_rng = np.random.default_rng()
+
+        # 先运行一次评估让根节点展开子节点（如果有的话）
+        if not self.root.is_expanded():
+            legal_moves = self.root.state.get_legal_moves()
+            if len(legal_moves) > 0:
+                self.evaluator.add(self.root, legal_moves)
+                self.evaluator.evaluate()
+
+        # 给根节点的每个子节点加入 Dirichlet 噪声
+        if len(self.root.children) > 0:
+            num_children = len(self.root.children)
+            dirichlet_noise = np_rng.dirichlet(np.full(num_children, 0.3))  # AlphaZero: alpha=0.3
+            for (move, child), noise in zip(self.root.children.items(), dirichlet_noise):
+                # 原始网络先验（来自 prior）
+                original_prior = max(child.prior, 1e-8)
+                # AlphaZero: (1 - 0.25) * p + 0.25 * noise
+                noisy_prior = 0.75 * original_prior + 0.25 * noise
+                child.prior = noisy_prior
+
+        # ============================================================
         # Phase 1: 运行所有模拟，收集未评估节点（边收边评）
         # ============================================================
         for _ in range(self.simulations):
