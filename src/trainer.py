@@ -279,6 +279,7 @@ def train(
     lr: float = 0.001,
     batch_size: int = 256,
     model_dir: str = "models",
+    checkpoint: str = None,  # None=无恢复, "auto"=自动选择, path=指定checkpoint
     checkpoint_every: int = 10,
     verbose: bool = True,
     n_workers: int = 8
@@ -304,7 +305,33 @@ def train(
     """
     trainer = Trainer(net, device, lr=lr, batch_size=batch_size, model_dir=model_dir)
 
-    # 预训练：优先用 Broadcast PGN（高质量赛事数据），fallback 到普通 PGN
+    # ── checkpoint 恢复逻辑 ──────────────────────────────────────────
+    resume_from = None
+    start_iteration = 1
+
+    if checkpoint == "auto":
+        # 自动选择：优先最新的 iter 模型，其次 pretrain
+        import glob
+        iter_models = sorted(glob.glob(os.path.join(model_dir, "model_iter_*.pt")))
+        if iter_models:
+            resume_from = iter_models[-1]
+        elif os.path.exists(os.path.join(model_dir, "model_pretrain.pt")):
+            resume_from = os.path.join(model_dir, "model_pretrain.pt")
+    elif checkpoint and os.path.exists(checkpoint):
+        resume_from = checkpoint
+
+    if resume_from:
+        trainer.load_model(resume_from)
+        fname = os.path.basename(resume_from)
+        if fname.startswith("model_iter_"):
+            try:
+                start_iteration = int(fname.replace("model_iter_", "").replace(".pt", "")) + 1
+            except:
+                start_iteration = 1
+        if verbose:
+            print(f"\n[Resume] Loaded checkpoint: {resume_from}")
+            print(f"[Resume] Starting from iteration {start_iteration}")
+    # ── 预训练：优先用 Broadcast PGN（高质量赛事数据），fallback 到普通 PGN
     broadcast_files = [
         "/mnt/f/chess_data/lichess_db_broadcast_2026-03.pgn.zst",
         "/mnt/f/chess_data/lichess_db_broadcast_2026-02.pgn.zst",
@@ -344,7 +371,7 @@ def train(
     else:
         print(f"\n[0/3] No supervised data found, skipping pretrain")
 
-    for iteration in range(1, iterations + 1):
+    for iteration in range(start_iteration, iterations + 1):
         iter_start = time.time()
         
         if verbose:

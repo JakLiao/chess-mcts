@@ -18,6 +18,7 @@ train(
     games_per_iteration=50,
     simulations_per_move=400,
     n_workers=16,
+    checkpoint="auto",  # 自动从最新 checkpoint 恢复
     verbose=True
 )
 "
