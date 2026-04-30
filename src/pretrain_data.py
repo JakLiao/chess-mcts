@@ -1058,13 +1058,29 @@ def _stream_pgn(
             state = _chess_board_to_state(board)
             state_tensor = board_to_tensor(state).numpy()
 
-            # 均匀策略（Broadcasts PGN 没有着法概率）
-            policy = np.ones(NUM_MOVES, dtype=np.float32) / NUM_MOVES
+            # One-hot policy from the actual move played in the game
+            # (broadcasts don't have move probabilities, but we have the actual move!)
+            policy_target = np.zeros(NUM_MOVES, dtype=np.float32)
+            move = node.move
+            if move is not None:
+                uci = move.uci()  # e.g. "e2e4" or "e7e8q"
+                board_state = _chess_board_to_state(board)
+                chess_move = board_state.uci_to_move(uci)
+                if chess_move is not None:
+                    move_idx = move_to_index(chess_move)
+                    if 0 <= move_idx < NUM_MOVES:
+                        policy_target[move_idx] = 1.0
+
+            if policy_target.sum() == 0:
+                # Fallback: uniform if move encoding failed
+                policy_target = np.ones(NUM_MOVES, dtype=np.float32) / NUM_MOVES
+            else:
+                policy_target = policy_target / policy_target.sum()
 
             samples.append({
                 'state': state_tensor,
-                'policy': policy,
-                'value': eval_value,
+                'policy': policy_target,
+                'value': game_value,  # Game outcome (1/0/-1), not eval comment
                 'elo': avg_elo,
             })
             sample_count += 1
