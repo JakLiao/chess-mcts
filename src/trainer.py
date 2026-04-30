@@ -81,7 +81,7 @@ class Trainer:
         self.best_loss = float('inf')
         
     def train_step(self, states: torch.Tensor, target_policies: torch.Tensor, 
-                   target_values: torch.Tensor) -> Tuple[float, float, float]:
+                   target_values: torch.Tensor, train_value: bool = True) -> Tuple[float, float, float]:
         """
         单个训练步骤
         
@@ -89,6 +89,7 @@ class Trainer:
             states: [batch, 18, 8, 8]
             target_policies: [batch, num_moves]
             target_values: [batch, 1]
+            train_value: 是否训练 value head (pretrain 时关闭)
             
         Returns:
             (total_loss, policy_loss, value_loss)
@@ -107,8 +108,12 @@ class Trainer:
         
         # 价值损失 (MSE) with Label Smoothing
         # Label smoothing: 1.0 → 0.95, -1.0 → -0.95, 0.0 → 0.05
-        smoothed_target = target_values * 0.9 + 0.05 * torch.sign(target_values).clamp(min=0)
-        value_loss = torch.mean((pred_values - smoothed_target) ** 2)
+        # FIX: pretrain 阶段关闭 value head 训练，避免最终赛果噪声干扰
+        if train_value:
+            smoothed_target = target_values * 0.9 + 0.05 * torch.sign(target_values).clamp(min=0)
+            value_loss = torch.mean((pred_values - smoothed_target) ** 2)
+        else:
+            value_loss = torch.tensor(0.0, device=pred_values.device)
         
         # 总损失
         total_loss = policy_loss + value_loss
@@ -124,7 +129,7 @@ class Trainer:
         
         return total_loss.detach().item(), policy_loss.detach().item(), value_loss.detach().item()
     
-    def train_epoch(self, game_data: List[Dict]) -> Tuple[float, float, float]:
+    def train_epoch(self, game_data: List[Dict], train_value: bool = True) -> Tuple[float, float, float]:
         """
         训练一个 epoch
         """
@@ -144,7 +149,7 @@ class Trainer:
         
         for states, target_policies, target_values in dataloader:
             loss, policy_loss, value_loss = self.train_step(
-                states, target_policies, target_values
+                states, target_policies, target_values, train_value=train_value
             )
             total_loss += loss
             total_policy_loss += policy_loss
@@ -213,7 +218,7 @@ class Trainer:
         for epoch in range(1, epochs + 1):
             epoch_start = time.time()
 
-            avg_loss, policy_loss, value_loss = self.train_epoch(supervised_data)
+            avg_loss, policy_loss, value_loss = self.train_epoch(supervised_data, train_value=False)
 
             epoch_time = time.time() - epoch_start
 
