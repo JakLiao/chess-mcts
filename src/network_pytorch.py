@@ -16,8 +16,7 @@ from typing import Tuple
 from src.move_encoding import NUM_MOVES
 
 # 超参数
-INPUT_CHANNELS = 18
-BOARD_SIZE = 8
+INPUT_CHANNELS = 19   # 18 Stanley planes + 1 side-to-move plane
 
 # 残差块数 (AlphaZero 使用 19 个，这里用 8 个作为平衡)
 NUM_RESIDUAL_BLOCKS = 8
@@ -135,7 +134,7 @@ class ChessNet(nn.Module):
         前向传播
         
         Args:
-            x: [batch, 18, 8, 8] 斯坦利表示法棋盘
+            x: [batch, 19, 8, 8] 斯坦利表示法棋盘 (含side-to-move平面)
             
         Returns:
             policy: [batch, num_moves] 着法概率分布
@@ -165,18 +164,18 @@ class ChessNet(nn.Module):
 
 def board_to_tensor(state) -> torch.Tensor:
     """
-    将棋盘状态转换为 PyTorch 张量
+    将棋盘状态转换为 PyTorch 张量 (Stanley格式 + side-to-move)
     
     Args:
         state: BoardState 对象
         
     Returns:
-        torch.Tensor: [18, 8, 8] 张量
+        torch.Tensor: [19, 8, 8] 张量 (planes 0-17: Stanley, plane 18: side-to-move)
     """
     import numpy as np
     from src.chess_types import Piece
     
-    planes = np.zeros((18, 8, 8), dtype=np.float32)
+    planes = np.zeros((19, 8, 8), dtype=np.float32)
     
     for r in range(8):
         for c in range(8):
@@ -228,7 +227,12 @@ def board_to_tensor(state) -> torch.Tensor:
     if state.en_passant_square is not None:
         col = state.en_passant_square % 8
         planes[17] = float(col) / 7.0  # 归一化到 [0, 1]
-        
+    
+    # 平面 18: side-to-move (1.0=白方走棋, 0.0=黑方走棋)
+    # 这是关键修复：没有这层，board_to_tensor无法区分白先/黑先局面
+    # 导致镜像增强时同一tensor对应两个相反的value标签
+    planes[18] = 1.0 if state.side_to_move else 0.0
+    
     return torch.from_numpy(planes)
 
 
@@ -240,7 +244,7 @@ if __name__ == "__main__":
     net = ChessNet().to(device)
     
     # 测试前向传播
-    x = torch.randn(2, 18, 8, 8).to(device)
+    x = torch.randn(2, 19, 8, 8).to(device)
     policy, value = net(x)
     
     print(f"Input shape: {x.shape}")
