@@ -101,6 +101,10 @@ class BatchEvaluator:
 
                 new_state = node.state.make_move(move)
                 child = MCTSNode(new_state, parent=node, move=move, prior=prior)
+                # 存储网络评估值（从孩子的视角，即当前走子方）
+                # raw value v = 网络对 parent 视角的评估（正=parent胜）
+                # 孩子的视角相反：孩子的 cached_value = -v
+                child._cached_value = -float(values[i])
                 node.children[move] = child
 
 

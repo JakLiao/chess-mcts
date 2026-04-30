@@ -310,20 +310,20 @@ def train(
         all_supervised = []
         for bf in available_broadcast:
             print(f"  Loading {os.path.basename(bf)}...")
-            data = load_broadcast_pgn(bf, max_games=50000, min_elo=2000, max_moves_per_game=25)
+            data = load_broadcast_pgn(bf, max_games=50000, min_elo=2000, max_moves_per_game=40)
             print(f"    -> {len(data)} samples")
             all_supervised.extend(data)
         supervised_data = all_supervised
         print(f"  Total: {len(supervised_data)} supervised samples")
-        print(f"  Pretraining (5 epochs)...")
-        trainer.pretrain_from_supervised_data(supervised_data, epochs=5, lr=0.002, verbose=True)
+        print(f"  Pretraining (15 epochs)...")
+        trainer.pretrain_from_supervised_data(supervised_data, epochs=15, lr=0.002, verbose=True)
     elif os.path.exists(pretrain_path):
         print(f"\n[0/3] Loading supervised data from {pretrain_path}...")
         from src.pretrain_data import load_pgn_games
         supervised_data = load_pgn_games(pretrain_path, max_games=10000, max_moves_per_game=20)
         print(f"  Loaded {len(supervised_data)} samples")
-        print(f"  Pretraining (5 epochs)...")
-        trainer.pretrain_from_supervised_data(supervised_data, epochs=5, lr=0.002, verbose=True)
+        print(f"  Pretraining (15 epochs)...")
+        trainer.pretrain_from_supervised_data(supervised_data, epochs=15, lr=0.002, verbose=True)
     else:
         print(f"\n[0/3] No supervised data found, skipping pretrain")
 
