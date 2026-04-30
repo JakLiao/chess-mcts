@@ -657,6 +657,8 @@ def generate_parallel_games(
             'scheduler_state_dict': {},
             'best_loss': float('inf')
         }, weight_path)
+        # 确保文件完全写入磁盘后再启动 worker
+        os.sync()
 
     # 构建任务参数：每局游戏一个任务
     tasks: List[Tuple] = []
