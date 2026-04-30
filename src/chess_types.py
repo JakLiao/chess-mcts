@@ -649,9 +649,34 @@ class BoardState:
         return moves
         
     def move_to_uci(self, move: Move) -> str:
-        """将着法转换为 UCI 格式"""
-        from_sq, to_sq = move
-        return self._square_to_uci(from_sq) + self._square_to_uci(to_sq)
+        """将着法转换为 UCI 格式
+
+        Move 格式：
+        - (from_sq, to_sq)              : 普通着法
+        - (from_sq, to_sq, promo)      : 升变着法，promo 为 Piece 值（5/4/3/2 或 11/10/9/8）
+        - (from_sq, to_sq, -1)         : 吃过路兵
+        - (from_sq, to_sq, str)        : 王车易位（如 'WK'）
+        """
+        from_sq, to_sq = move[0], move[1]
+        uci = self._square_to_uci(from_sq) + self._square_to_uci(to_sq)
+        if len(move) >= 3:
+            promo = move[2]
+            if promo == -1:
+                # 吃过路兵：UCI 格式不加后缀，就是标准走法
+                pass
+            elif isinstance(promo, str):
+                # 王车易位：UCI 格式不加后缀
+                pass
+            else:
+                # 升变：promo 是 Piece 值，映射到 UCI 字母
+                promo_map = {
+                    Piece.W_QUEEN: 'q', Piece.W_ROOK: 'r',
+                    Piece.W_BISHOP: 'b', Piece.W_KNIGHT: 'n',
+                    Piece.B_QUEEN: 'q', Piece.B_ROOK: 'r',
+                    Piece.B_BISHOP: 'b', Piece.B_KNIGHT: 'n',
+                }
+                uci += promo_map.get(promo, 'q')
+        return uci
         
     def uci_to_move(self, uci: str) -> Optional[Move]:
         """将 UCI 格式转换为着法"""
