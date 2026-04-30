@@ -79,24 +79,25 @@ class PolicyHead(nn.Module):
 
 
 class ValueHead(nn.Module):
-    """价值头: 评估局面，输出 [-1, 1]"""
+    """价值头: 评估局面，输出 [-1, 1]
+    
+    Simplified architecture: global average pooling + fc layers.
+    NO BatchNorm (avoids running stat divergence) and minimal ReLU depth
+    (avoids dead ReLU / gradient starvation).
+    """
     
     def __init__(self, channels: int):
         super().__init__()
-        self.conv = nn.Conv2d(channels, 1, kernel_size=1, bias=False)
-        self.bn = nn.BatchNorm2d(1)
-        self.fc1 = nn.Linear(8 * 8, 64)
-        self.fc2 = nn.Linear(64, 1)
+        self.fc1 = nn.Linear(channels, 128)
+        self.fc2 = nn.Linear(128, 1)
         
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv(x)
-        x = self.bn(x)
-        x = F.relu(x)
-        x = x.view(x.size(0), -1)  # 展平
-        x = self.fc1(x)
-        x = F.relu(x)
-        x = self.fc2(x)
-        return torch.tanh(x)
+        # Global average pool over spatial dimensions: [B, channels, 8, 8] -> [B, channels]
+        v = x.mean(dim=[2, 3])  # [B, channels]
+        v = self.fc1(v)  # [B, 128]
+        v = F.relu(v)  # Single ReLU - hard to saturate with only 1 layer
+        v = self.fc2(v)  # [B, 1]
+        return torch.tanh(v)
 
 
 class ChessNet(nn.Module):
