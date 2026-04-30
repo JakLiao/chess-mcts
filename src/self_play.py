@@ -448,7 +448,7 @@ class SelfPlayGame:
                     self.values[i] = game_result     # 白走步
                 else:
                     self.values[i] = -game_result    # 黑走步
-                step_idx += 1
+            step_idx += 1  # FIX: 每个原始样本（无论是否镜像）都递增
 
         for i in range(len(self.states)):
             game_data.append({

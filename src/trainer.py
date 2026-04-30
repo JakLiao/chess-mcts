@@ -314,14 +314,20 @@ def train(
             print(f"    -> {len(data)} samples")
             all_supervised.extend(data)
         supervised_data = all_supervised
-        print(f"  Total: {len(supervised_data)} supervised samples")
+        # FIX: 过滤 draw 样本（value=0.0 的样本对价值学习无梯度）
+        original_count = len(supervised_data)
+        supervised_data = [s for s in supervised_data if s['value'] != 0.0]
+        print(f"  Total: {len(supervised_data)} supervised samples ({original_count - len(supervised_data)} draw samples filtered)")
         print(f"  Pretraining (15 epochs)...")
         trainer.pretrain_from_supervised_data(supervised_data, epochs=15, lr=0.002, verbose=True)
     elif os.path.exists(pretrain_path):
         print(f"\n[0/3] Loading supervised data from {pretrain_path}...")
         from src.pretrain_data import load_pgn_games
         supervised_data = load_pgn_games(pretrain_path, max_games=10000, max_moves_per_game=20)
-        print(f"  Loaded {len(supervised_data)} samples")
+        # FIX: 过滤 draw 样本（value=0.0 的样本对价值学习无梯度）
+        original_count = len(supervised_data)
+        supervised_data = [s for s in supervised_data if s['value'] != 0.0]
+        print(f"  Loaded {len(supervised_data)} samples ({original_count - len(supervised_data)} draw samples filtered)")
         print(f"  Pretraining (15 epochs)...")
         trainer.pretrain_from_supervised_data(supervised_data, epochs=15, lr=0.002, verbose=True)
     else:
