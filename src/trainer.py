@@ -243,6 +243,12 @@ class Trainer:
         if verbose:
             print(f"[pretrain] Completed. Best loss: {best_loss:.4f}")
 
+        # 保存预训练模型
+        pretrain_path = os.path.join(self.model_dir, "model_pretrain.pt")
+        self.save_model(pretrain_path)
+        if verbose:
+            print(f"  Saved pretrain model to {pretrain_path}")
+
         return final_loss, final_policy_loss, final_value_loss
 
     def save_model(self, path: str):
