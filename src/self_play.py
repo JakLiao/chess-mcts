@@ -160,7 +160,7 @@ class SelfPlayMCTS:
         self.root: Optional[MCTSNode] = None
         self.evaluator: Optional[BatchEvaluator] = None
 
-    def search(self, state: GameState) -> Tuple[Move, List[Tuple[Move, float]]]:
+    def search(self, state: GameState, temperature: float = 0.0) -> Tuple[Move, List[Tuple[Move, float]]]:
         """执行 MCTS 搜索（动态阈值批量评估版）"""
         self.root = MCTSNode(state)
         # Reuse evaluator if already set (allows injection of custom evaluator for testing)
@@ -220,7 +220,7 @@ class SelfPlayMCTS:
         for _ in range(self.simulations):
             self._backup_simulation(self.root)
 
-        move_probs = self._get_move_probs(self.root)
+        move_probs = self._get_move_probs(self.root, temperature=temperature)
 
         if move_probs:
             best_move = max(move_probs, key=lambda x: x[1])[0]
@@ -379,7 +379,11 @@ class SelfPlayGame:
             if len(self.states) >= self.max_moves:
                 break
 
-            best_move, move_probs = self.mcts.search(self.state)
+            # AlphaZero-style temperature schedule:
+            # 前10步高温探索（temperature=1.0），之后低温利用（temperature=0）
+            num_moves_made = len(self.states) // (1 if not self.data_augmentation else 2)
+            temperature = 1.0 if num_moves_made < 10 else 0.0
+            best_move, move_probs = self.mcts.search(self.state, temperature=temperature)
 
             if best_move is None:
                 break
@@ -423,11 +427,28 @@ class SelfPlayGame:
 
         self.values = [0.0] * len(self.states)
 
+        # FIX: 正确分配 value 标签
+        # 网络学习"白方视角": value=+1 表示白棋子赢了, value=-1 表示黑棋子赢了
+        # game_result 是从"白棋子"角度的结果: +1=白棋子赢, -1=黑棋子赢
+        #
+        # 原始样本: 根据该步的实际颜色判断
+        #   偶数步(step%2==0) = 白走 -> value = game_result
+        #   奇数步(step%2==1) = 黑走 -> value = -game_result
+        #   (黑走步时, 白棋子视角的结果需要取反)
+        #
+        # 镜像样本: mirror_board_state 翻转了棋子颜色,
+        #   原"黑棋子"变成新"白棋子", 因此结果需要取反
+        #   -> value = -game_result
+        step_idx = 0
         for i in range(len(self.states)):
-            if i % 2 == 0:
-                self.values[i] = game_result
-            else:
+            if self.mirror_flags[i]:  # 镜像样本: 棋子颜色已翻转
                 self.values[i] = -game_result
+            else:  # 原始样本: 根据该步的颜色
+                if step_idx % 2 == 0:
+                    self.values[i] = game_result     # 白走步
+                else:
+                    self.values[i] = -game_result    # 黑走步
+                step_idx += 1
 
         for i in range(len(self.states)):
             game_data.append({
