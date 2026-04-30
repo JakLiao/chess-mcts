@@ -81,22 +81,37 @@ class PolicyHead(nn.Module):
 class ValueHead(nn.Module):
     """价值头: 评估局面，输出 [-1, 1]
     
-    Simplified architecture: global average pooling + fc layers.
-    NO BatchNorm (avoids running stat divergence) and minimal ReLU depth
-    (avoids dead ReLU / gradient starvation).
+    Uses TWO pathways:
+    1. Global average pooling (smooth, low variance) - provides stable baseline
+    2. Max pooling (highlights discriminative features) - provides learning signal
+    
+    This ensures that even if GAP features are similar across positions,
+    the max-pool features provide enough variance for learning.
     """
     
     def __init__(self, channels: int):
         super().__init__()
-        self.fc1 = nn.Linear(channels, 128)
-        self.fc2 = nn.Linear(128, 1)
+        # GAP path: stable baseline
+        self.fc_gap = nn.Linear(channels, 64)
+        # Max-pool path: highlights differences
+        self.fc_max = nn.Linear(channels, 64)
+        # Combined head
+        self.fc_out = nn.Linear(128, 1)
         
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Global average pool over spatial dimensions: [B, channels, 8, 8] -> [B, channels]
-        v = x.mean(dim=[2, 3])  # [B, channels]
-        v = self.fc1(v)  # [B, 128]
-        v = F.relu(v)  # Single ReLU - hard to saturate with only 1 layer
-        v = self.fc2(v)  # [B, 1]
+        # GAP: [B, channels, 8, 8] -> [B, channels]
+        gap = x.mean(dim=[2, 3])
+        v_gap = self.fc_gap(gap)  # [B, 64]
+        v_gap = F.relu(v_gap)
+        
+        # Max pool: highlights peak activations
+        v_max = x.max(dim=2)[0].max(dim=2)[0]  # [B, channels] - max over H and W
+        v_max = self.fc_max(v_max)  # [B, 64]
+        v_max = F.relu(v_max)
+        
+        # Combine both pathways
+        v = torch.cat([v_gap, v_max], dim=1)  # [B, 128]
+        v = self.fc_out(v)  # [B, 1]
         return torch.tanh(v)
 
 
