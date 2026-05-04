@@ -26,7 +26,7 @@ def main():
           batch_size=256,
           model_dir=model_dir,
           checkpoint='auto',
-          n_workers=0,        # 串行，避免 DataLoader 多进程问题
+          n_workers=16,
           verbose=True)
 
 
