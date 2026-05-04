@@ -325,14 +325,20 @@ def train(
         fname = os.path.basename(resume_from)
         if fname.startswith("model_iter_"):
             try:
-                start_iteration = int(fname.replace("model_iter_", "").replace(".pt", "")) + 1
+                # model_iter_N.pt: 第 N 次迭代保存的检查点
+                # start_iteration = N：下次从第 N 次迭代开始（重新跑）
+                # 配合 "已完成则跳过" 的保存逻辑：iter N 保存 → 下次从 N 开始 → 如果 N 已存在则不覆盖
+                start_iteration = int(fname.replace("model_iter_", "").replace(".pt", ""))
             except:
                 start_iteration = 1
         if verbose:
             print(f"\n[Resume] Loaded checkpoint: {resume_from}")
             print(f"[Resume] Starting from iteration {start_iteration}")
-    # ── 预训练（仅从头训练时需要）───────────────────────────────
-    if start_iteration == 1:
+    # ── 预训练（仅需要时运行）────────────────────────────────
+    pretrain_path = os.path.join(model_dir, "model_pretrain.pt")
+    # 只有 start_iteration==1 且 model_pretrain.pt 不存在时才跑预训练
+    # 如果有 model_pretrain.pt（resume 或手动复制），直接跳过预训练
+    if start_iteration == 1 and not os.path.exists(pretrain_path):
         broadcast_files = [
             "/mnt/f/chess_data/lichess_db_broadcast_2026-03.pgn.zst",
             "/mnt/f/chess_data/lichess_db_broadcast_2026-02.pgn.zst",
@@ -340,7 +346,7 @@ def train(
         ]
         available_broadcast = [f for f in broadcast_files if os.path.exists(f)]
 
-        pretrain_path = "/mnt/f/chess_data/lichess_games.pgn"
+        pgn_path = "/mnt/f/chess_data/lichess_games.pgn"
         use_broadcast = len(available_broadcast) > 0
 
         if use_broadcast:
@@ -358,10 +364,10 @@ def train(
             print(f"  Total: {len(supervised_data)} supervised samples ({original_count - len(supervised_data)} draw samples filtered)")
             print(f"  Pretraining (15 epochs)...")
             trainer.pretrain_from_supervised_data(supervised_data, epochs=15, lr=0.002, verbose=True)
-        elif os.path.exists(pretrain_path):
-            print(f"\n[0/3] Loading supervised data from {pretrain_path}...")
+        elif os.path.exists(pgn_path):
+            print(f"\n[0/3] Loading supervised data from {pgn_path}...")
             from src.pretrain_data import load_pgn_games
-            supervised_data = load_pgn_games(pretrain_path, max_games=10000, max_moves_per_game=20)
+            supervised_data = load_pgn_games(pgn_path, max_games=10000, max_moves_per_game=20)
             original_count = len(supervised_data)
             supervised_data = [s for s in supervised_data if s['value'] != 0.0]
             print(f"  Loaded {len(supervised_data)} samples ({original_count - len(supervised_data)} draw samples filtered)")
@@ -370,7 +376,10 @@ def train(
         else:
             print(f"\n[0/3] No supervised data found, skipping pretrain")
     else:
-        if verbose:
+        if start_iteration == 1 and os.path.exists(pretrain_path):
+            if verbose:
+                print(f"\n[Resume] Skipping pretrain (model_pretrain.pt found) — starting self-play from iteration 1")
+        elif verbose:
             print(f"\n[Resume] Skipping pretrain — starting self-play from iteration {start_iteration}")
 
     for iteration in range(start_iteration, iterations + 1):
