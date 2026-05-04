@@ -1000,10 +1000,11 @@ def _stream_pgn(
         try:
             game = chess.pgn.read_game(pgn_io)
         except Exception as e:
-            # 跳过格式错误的游戏，继续读下一行
-            # 但这可能会卡住，因为不知道要跳过多少内容
-            # 简单策略：遇到错误就停止
-            break
+            # 跳过格式错误的游戏（如 0-0 而非 O-O 的非标准易位记法）
+            # chess.pgn.read_game() 读到异常时已消费了部分内容，
+            # 下一行即下一个游戏的开头，直接继续即可
+            print(f"  [WARN] Skipping game due to parse error: {e}")
+            continue
         if game is None:
             break
 
