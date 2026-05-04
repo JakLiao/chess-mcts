@@ -428,32 +428,28 @@ class SelfPlayGame:
         self.values = [0.0] * len(self.states)
 
         # FIX: 正确分配 value 标签
-        # 网络学习"白方视角": value=+1 表示白棋子赢了, value=-1 表示黑棋子赢了
+        # 网络学习"当前走棋方视角": value=+1 表示当前走棋方赢, value=-1 表示当前走棋方输
         # game_result 是从"白棋子"角度的结果: +1=白棋子赢, -1=黑棋子赢
         #
-        # 原始样本: 根据该步的实际颜色判断
-        #   偶数步(step%2==0) = 白走 -> value = game_result
-        #   奇数步(step%2==1) = 黑走 -> value = -game_result
-        #   (黑走步时, 白棋子视角的结果需要取反)
+        # 原始样本: 根据该步的实际走棋方判断
+        #   偶数步(step%2==0) = 白方走棋 -> value = game_result (白方视角=当前走棋方视角)
+        #   奇数步(step%2==1) = 黑方走棋 -> value = -game_result (取反后=黑方/当前走棋方视角)
         #
-        # 镜像样本: mirror_board_state 翻转了棋子颜色,
-        #   原"黑棋子"变成新"白棋子", 因此结果需要取反
-        #   -> value = -game_result
+        # 镜像样本: mirror_board_state 翻转棋盘和走棋方,
+        #   原黑方变成新白方且轮到新白方走棋, 原白方变成新黑方
+        #   镜像后当前走棋方是新白方(原黑方), 所以从当前走棋方视角:
+        #   原白赢(game_result=+1) => 原黑输 => 新白方输 => value = -game_result
         step_idx = 0
         for i in range(len(self.states)):
             if self.mirror_flags[i]:
-                # 镜像样本：棋盘完全翻转，原"黑棋子"变"白棋子"，原"白棋子"变"黑棋子"
-                # 网络始终从"当前局面轮到走棋的一方"角度学习，镜像后轮到白方走棋
-                # 但棋盘内容已交换（白变黑/黑变白），所以结果需要取反
-                # 实际上 mirror_board_state 已经翻转了 side_to_move，镜像样本始终是"轮到白走"的局面
-                # 因此镜像样本的 value 始终 = -game_result（与 step_idx 无关）
+                # 镜像样本：见上方注释说明，value = -game_result
                 self.values[i] = -game_result
             else:
-                # 原始样本：严格按 step_idx 奇偶判断
+                # 原始样本：根据当前走棋方（step_idx奇偶）决定
                 if step_idx % 2 == 0:
-                    self.values[i] = game_result      # 白走步
+                    self.values[i] = game_result      # 白方走棋
                 else:
-                    self.values[i] = -game_result     # 黑走步
+                    self.values[i] = -game_result     # 黑方走棋
                 step_idx += 1
 
         for i in range(len(self.states)):

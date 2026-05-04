@@ -618,13 +618,34 @@ class UCIEngine:
                    multipv_idx: int = 1, eval_score: float = 0.0):
         uci_moves = [self._format_uci_move(m) for m in pv_moves]
         pv_str = ' '.join(uci_moves) if uci_moves else ''
+        # eval_score: from side-to-move perspective, -1 to 1
+        # WDL: win/draw/loss probabilities for side to move
         slope = 4.0
+
+        # Use sigmoid to convert eval_score to win probability
+        # win_prob = P(side to move wins)
         win_prob = 1.0 / (1.0 + math.exp(-slope * eval_score))
-        loss_prob = 1.0 / (1.0 + math.exp(-slope * (-eval_score)))
-        draw_prob = 1.0 - max(win_prob, loss_prob)
+        # loss_prob = P(side to move loses) = P(opponent wins)
+        loss_prob = 1.0 / (1.0 + math.exp(slope * eval_score))
+        # draw_prob: ensure non-negative
+        draw_prob = max(0.0, 1.0 - win_prob - loss_prob)
+
+        # Normalize to ensure sum = 1
         total = win_prob + draw_prob + loss_prob
-        win = int(win_prob / total * 1000); draw = int(draw_prob / total * 1000)
+        if total > 0:
+            win_prob /= total
+            loss_prob /= total
+            draw_prob /= total
+
+        win = int(win_prob * 1000 + 0.5)
+        draw = int(draw_prob * 1000 + 0.5)
         loss = 1000 - win - draw
+        # Fix rounding errors
+        if loss < 0:
+            loss = 0
+            if win + draw > 1000:
+                draw = 1000 - win
+
         self._output(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                      f"nps {int(nps)} multipv {multipv_idx} "
                      f"score cp {int(eval_score * 100)} "
@@ -664,15 +685,18 @@ class UCIEngine:
         def callback(depth: int, seldepth: int, nodes: int, nps: float):
             if self._stop_flag or not self.mcts.root or not self.mcts.root.children:
                 return
-            probs = sorted([(m, self.mcts.root.children[m].visit_count)
-                           for m in self.mcts.root.children],
-                          key=lambda x: x[1], reverse=True)
-            for rank, (move, _) in enumerate(probs[:self.multipv], 1):
-                pv = self._build_pv(self.mcts.root, move)
-                child = self.mcts.root.children[move]
+            # Sort moves by eval_score from side-to-move perspective (best first)
+            move_scores = []
+            for m in self.mcts.root.children:
+                child = self.mcts.root.children[m]
                 raw_value = child.value if child else 0.0
+                eval_score = -raw_value  # from side-to-move perspective
+                move_scores.append((m, eval_score))
+            move_scores.sort(key=lambda x: x[1], reverse=True)
+            for rank, (move, score) in enumerate(move_scores[:self.multipv], 1):
+                pv = self._build_pv(self.mcts.root, move)
                 self._send_info(depth, seldepth, nodes, nps, pv,
-                              multipv_idx=rank, eval_score=-raw_value)
+                              multipv_idx=rank, eval_score=score)
 
         effective_sims = self.mcts.num_simulations
         if max_depth is not None and effective_sims < 100000:
