@@ -397,15 +397,17 @@ class BoardState:
     def is_square_attacked(self, square: int, by_white: bool) -> bool:
         """检查某方格是否被对方攻击"""
         r, c = square // 8, square % 8
-        # by_white=True → checking if WHITE attacks → enemy is WHITE piece
-        enemy_pawn = Piece.W_PAWN if by_white else Piece.B_PAWN
+        # by_white=True → 检查白方棋子是否攻击目标格
+        # by_white=False → 检查黑方棋子是否攻击目标格
+        enemy_pawn   = Piece.W_PAWN   if by_white else Piece.B_PAWN
         enemy_knight = Piece.W_KNIGHT if by_white else Piece.B_KNIGHT
         enemy_bishop = Piece.W_BISHOP if by_white else Piece.B_BISHOP
-        enemy_rook = Piece.W_ROOK if by_white else Piece.B_ROOK
-        enemy_queen = Piece.W_QUEEN if by_white else Piece.B_QUEEN
-        enemy_king = Piece.W_KING if by_white else Piece.B_KING
-        
-        # 检查兵攻击: 白兵向上(行减小)，黑兵向下(行增大)
+        enemy_rook   = Piece.W_ROOK   if by_white else Piece.B_ROOK
+        enemy_queen  = Piece.W_QUEEN  if by_white else Piece.B_QUEEN
+        enemy_king   = Piece.W_KING   if by_white else Piece.B_KING
+
+        # 兵攻击方向：白兵向 rank 减小方向（棋盘上行），黑兵向 rank 增大方向（棋盘下行）
+        # 例如：白兵在 rank-6 能攻击 rank-5 的格，黑兵在 rank-2 能攻击 rank-3 的格
         pawn_dir = -1 if by_white else 1
         for dc in [-1, 1]:
             nr, nc = r + pawn_dir, c + dc

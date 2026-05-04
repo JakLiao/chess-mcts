@@ -441,14 +441,20 @@ class SelfPlayGame:
         #   -> value = -game_result
         step_idx = 0
         for i in range(len(self.states)):
-            if self.mirror_flags[i]:  # 镜像样本: 棋子颜色已翻转
+            if self.mirror_flags[i]:
+                # 镜像样本：棋盘完全翻转，原"黑棋子"变"白棋子"，原"白棋子"变"黑棋子"
+                # 网络始终从"当前局面轮到走棋的一方"角度学习，镜像后轮到白方走棋
+                # 但棋盘内容已交换（白变黑/黑变白），所以结果需要取反
+                # 实际上 mirror_board_state 已经翻转了 side_to_move，镜像样本始终是"轮到白走"的局面
+                # 因此镜像样本的 value 始终 = -game_result（与 step_idx 无关）
                 self.values[i] = -game_result
-            else:  # 原始样本: 根据该步的颜色
+            else:
+                # 原始样本：严格按 step_idx 奇偶判断
                 if step_idx % 2 == 0:
-                    self.values[i] = game_result     # 白走步
+                    self.values[i] = game_result      # 白走步
                 else:
-                    self.values[i] = -game_result    # 黑走步
-            step_idx += 1  # FIX: 每个原始样本（无论是否镜像）都递增
+                    self.values[i] = -game_result     # 黑走步
+                step_idx += 1
 
         for i in range(len(self.states)):
             game_data.append({

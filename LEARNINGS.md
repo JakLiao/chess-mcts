@@ -46,3 +46,12 @@
 - **训练时**：有限 sims（如 400-800）
 - **Engine 运行时**：不限时间，等 GUI 发指令，sims=100000
 - **注意**：两者是不同场景，不能混淆
+
+### UCI Engine 日志记录
+- **启动命令**：必须加 `--server` 参数，否则进交互模式
+- **日志方式**：stderr 和 stdout 一起重定向到文件
+```bash
+cd /home/xiaoduo/.openclaw/workspace-coding/chess-mcts-prototype
+source venv/bin/activate
+python -m src.uci_engine --model models/model_iter_3.pt --server --port 9876 2>&1 | tee uci_$(date +%Y%m%d_%H%M%S).log
+```
