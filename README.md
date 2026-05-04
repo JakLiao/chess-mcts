@@ -2,6 +2,22 @@
 
 一个完整的 **AlphaZero 风格国际象棋神经网络自训练原型**，从随机权重开始，通过自对弈（MCTS）+ 神经网络，实现无需人类对局数据的自训练棋类 AI。
 
+## 快速启动
+
+```bash
+# 训练（从 Iteration 1 开始，自动跳过 pretrain）
+cd ~/.openclaw/workspace-coding/chess-mcts-prototype
+PYTHONUNBUFFERED=1 nohup python3 scripts/run_train_iter1.py > logs/training.log 2>&1 &
+
+# 查看进度
+tail -f logs/training.log
+
+# 运行单元测试
+python3 -m pytest tests/ -v
+```
+
+详细脚本说明见 [docs/SCRIPTS.md](docs/SCRIPTS.md)。
+
 ## 项目描述
 
 本项目实现了一个 AlphaZero 风格的自训练系统，包含：
