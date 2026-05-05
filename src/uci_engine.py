@@ -62,7 +62,9 @@ class BatchCollectorNB:
 
     @staticmethod
     def _state_key(state: BoardState) -> str:
-        parts = [str(int(state.board[r][c])) for r in range(8) for c in range(8)]
+        # 兼容 BoardState（board 是 numpy 2D 数组）和 GameState（board 是 BoardState 对象）
+        board_arr = getattr(state, 'board_array', state.board)
+        parts = [str(int(board_arr[r][c])) for r in range(8) for c in range(8)]
         parts.append('w' if state.side_to_move else 'b')
         return ','.join(parts)
 

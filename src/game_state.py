@@ -117,6 +117,29 @@ class GameState:
     def get_legal_moves(self) -> List[Move]:
         """获取所有合法着法"""
         return self.board.generate_legal_moves()
+
+    # 别名，兼容 BoardState 接口（MCTSNode 等直接调 generate_legal_moves）
+    generate_legal_moves = get_legal_moves
+
+    # 兼容 BoardState 属性（MCTSNode.state 实际存 GameState）
+    @property
+    def zobrist_key(self) -> int:
+        return self.board.zobrist_key
+
+    @property
+    def half_move_clock(self) -> int:
+        """BoardState 用 half_move_clock，GameState 用 halfmove_clock"""
+        return self.board.half_move_clock
+
+    @property
+    def side_to_move(self) -> bool:
+        """BoardState 用 side_to_move，GameState 通过 board 代理"""
+        return self.board.side_to_move
+
+    # 供 BatchCollectorNB._state_key 使用：返回内层 BoardState 的 2D 数组
+    @property
+    def board_array(self):
+        return self.board.board
         
     def get_result(self) -> float:
         """
