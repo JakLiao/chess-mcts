@@ -3,17 +3,22 @@
 使用 PUCT (Polynomial Upper Confidence Trees) 选点算法
 """
 import numpy as np
+import torch
 from typing import Dict, List, Optional, Tuple
 import math
 
 from src.chess_types import BoardState, Move, Piece
-from src.network import board_to_stanley, move_to_index, NUM_MOVES, ChessNet
-from src.move_encoding import index_to_move
+from src.network_pytorch import board_to_tensor, ChessNet
+from src.move_encoding import move_to_index, index_to_move, NUM_MOVES
 from src.transposition_table import TranspositionTable, TT_EXACT, FLAG_EXACT
 
 # MCTS 超参数
-PUCT_C1 = 1.25  # PUCT 常数，控制探索
+PUCT_C1 = 1.5  # PUCT 常数，控制探索（增大促进探索）
 PUCT_C2 = 19652  # PUCT 常数，控制先验影响
+
+# Dirichlet 噪声参数（AlphaZero 风格）
+DIRICHLET_ALPHA = 0.3  # 噪声强度（0.3 是 AlphaZero 的值）
+DIRICHLET_EPSILON = 0.25  # 噪声混合比例（0.25 是 AlphaZero 的值）
 
 # 默认模拟次数
 DEFAULT_NUM_SIMULATIONS = 100
@@ -75,14 +80,26 @@ class MCTS:
     """
     
     def __init__(self, network, num_simulations: int = DEFAULT_NUM_SIMULATIONS, max_depth: int = DEFAULT_MAX_DEPTH,
-                 tt: Optional[TranspositionTable] = None):
+                 tt: Optional[TranspositionTable] = None, device: str = 'cpu',
+                 batch_collector=None, **kwargs):
         self.network = network
         self.num_simulations = num_simulations
         self.max_depth = max_depth
-        self.tt = tt  # 置换表（共享时多个 MCTS 共用）
+        self.tt = tt
+        self.device = device  # 保存设备信息
         self.root: Optional[MCTSNode] = None
-        self._cache: Dict[str, int] = {}  # zobrist_key -> node id（去重）
+        self._cache: Dict[str, int] = {}
         self._node_counter = 0
+        self._collector = batch_collector  # BatchCollectorNB for async GPU eval
+        self._mcts_id = id(self)  # unique ID for this MCTS instance (used by collector)
+
+    @staticmethod
+    def _state_key(state: BoardState) -> str:
+        """Compute a string key for state (for collector mapping)."""
+        board_arr = getattr(state, 'board_array', state.board)
+        parts = [str(int(board_arr[r][c])) for r in range(8) for c in range(8)]
+        parts.append('w' if state.side_to_move else 'b')
+        return ','.join(parts)
         
     def _get_state_key(self, state: BoardState) -> int:
         """用 Zobrist key 做状态唯一键"""
@@ -95,11 +112,22 @@ class MCTS:
         返回: (最佳着法, 价值评估, [(着法, 概率), ...])
         """
         # 初始化根节点
+        is_new_root = False
         if self.root is None or self._get_state_key(state) != self._get_state_key(self.root.state):
             self.root = MCTSNode(state)
+            is_new_root = True
             
-        # 执行模拟
-        for _ in range(self.num_simulations):
+        # 如果是新根节点，先展开它并添加 Dirichlet 噪声
+        if is_new_root and not self.root.is_expanded():
+            # 运行一次模拟展开根节点
+            self._run_simulation(self.root)
+            # 添加 Dirichlet 噪声（AlphaZero 风格）
+            if len(self.root.children) > 0:
+                self._add_dirichlet_noise(self.root)
+        
+        # 执行剩余模拟
+        sims_to_run = self.num_simulations - (1 if is_new_root else 0)
+        for _ in range(max(0, sims_to_run)):
             self._run_simulation(self.root)
             
         # 获取根节点的着法分布
@@ -180,41 +208,80 @@ class MCTS:
                         node.children[move] = child
                 return tt_entry.value
             
-        # 神经网络评估
-        state_planes = board_to_stanley(node.state)[np.newaxis, ...]  # 添加 batch 维度
-        policy, value = self.network(state_planes, training=False)
-        
-        # 转换为 numpy
-        policy = policy[0].numpy() if hasattr(policy, 'numpy') else policy[0]
-        value = value[0].numpy() if hasattr(value, 'numpy') else value[0]
-        
-        # 找最佳着法（用于 TT）
+        # 神经网络评估（优先用 collector 批量 GPU 评估）
+        policy_np, value_scalar = None, 0.0
+
+        if self._collector is not None:
+            # 非阻塞批量评估：注册到 collector，等评估线程凑 batch
+            added = self._collector.add(self._mcts_id, node.state, legal_moves)
+            if not added:
+                # 节点已在队列中，直接用 TT 值返回
+                pass
+            else:
+                # 尝试非阻塞获取结果
+                result = self._collector.get_result_noblock(self._mcts_id, node.state)
+                if result is not None:
+                    policy_np, value_scalar = result
+                else:
+                    # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
+                    result = self._collector.wait_result(self._mcts_id, node.state, timeout=5.0)
+                    if result is not None:
+                        policy_np, value_scalar = result
+                    else:
+                        # 超时：降级到同步评估
+                        with torch.no_grad():
+                            t = board_to_tensor(node.state).unsqueeze(0).to(self.device)
+                            pol, val = self.network(t)
+                        policy_np = torch.softmax(pol[0], dim=0).cpu().numpy()
+                        value_scalar = float(val[0, 0].cpu().item())
+        else:
+            # 无 collector，降级为同步评估
+            with torch.no_grad():
+                t = board_to_tensor(node.state).unsqueeze(0).to(self.device)
+                pol, val = self.network(t)
+            policy_np = torch.softmax(pol[0], dim=0).cpu().numpy()
+            value_scalar = float(val[0, 0].cpu().item())
+
+        # 找最佳着法（用于TT）
         best_move_for_tt = None
-        if len(policy) > 0:
-            best_idx = int(policy.argmax())
+        if policy_np is not None and len(policy_np) > 0:
+            best_idx = int(policy_np.argmax())
             best_move_for_tt = index_to_move(best_idx)  # returns Move object
-        
+
         # 创建子节点
         for move in legal_moves:
-            move_idx = move_to_index(move, node.state)
-            prior = policy[move_idx] if move_idx < len(policy) else 0.0
-            
+            move_idx = move_to_index(move)
+            prior = float(policy_np[move_idx]) if policy_np is not None and move_idx < len(policy_np) else 0.0
+
             new_state = node.state.make_move(move)
             child = MCTSNode(new_state, parent=node, move=move, prior=prior)
             node.children[move] = child
-            
+
         # 更新节点统计
         node.visit_count += 1
-        # 处理 value 可能是 numpy 数组的情况
-        value_scalar = float(value.flatten()[0]) if hasattr(value, 'flatten') else float(value)
         node.value_sum += value_scalar
-        
+
         # TT 写入
         if self.tt is not None:
             self.tt.store(key, depth=1, value=value_scalar,
                          flag=TT_EXACT, best_move=best_move_for_tt)
-        
+
         return value_scalar
+        
+    def _add_dirichlet_noise(self, node: MCTSNode):
+        """添加 Dirichlet 噪声到根节点的先验概率（AlphaZero 风格）"""
+        if len(node.children) == 0:
+            return
+            
+        import numpy as np
+        num_children = len(node.children)
+        # Dirichlet 噪声，alpha=0.3（AlphaZero 使用的值）
+        noise = np.random.dirichlet(np.full(num_children, DIRICHLET_ALPHA))
+        
+        # 混合原始先验和噪声：prior = (1 - eps) * original_prior + eps * noise
+        for i, (move, child) in enumerate(node.children.items()):
+            original_prior = max(child.prior, 1e-8)
+            child.prior = (1 - DIRICHLET_EPSILON) * original_prior + DIRICHLET_EPSILON * noise[i]
         
     def _puct_select(self, node: MCTSNode) -> Move:
         """
