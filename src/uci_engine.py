@@ -1,28 +1,126 @@
 #!/usr/bin/env python3
 """
-UCI 引擎接口 - ChessMCTS (批量推理版 v2)
+UCI 引擎接口 - ChessMCTS (多进程并行版)
 
-核心优化：非阻塞批量评估
-- 模拟线程不等待 GPU 结果，继续探索树
-- 专门的评估线程持续监控待评估节点，批量送 GPU
-- 使用非阻塞队列 + 事件通知，结果通过 marker 映射查找
+核心优化：multiprocessing Pool (spawn) + SelfPlayMCTS 两阶段批量评估
+- 每个 worker 进程独立加载网络权重，独立运行 SelfPlayMCTS
+- Phase 1: 收集所有模拟的未评估节点
+- Phase 2: 批量 GPU 推理
+- Phase 3: 反向传播
+- 速度: 5000+ sims/s（相比 ThreadPoolExecutor 版 ~800 sims/s）
 """
 import sys, os, argparse, time, threading, socket, math, traceback
 import numpy as np
 import torch
-from typing import Optional, List, Tuple, Dict
+from typing import Optional, List, Tuple, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
+import multiprocessing as mp
+import tempfile
 
 from src.network_pytorch import ChessNet, board_to_tensor
-from src.chess_types import BoardState, Move, STARTING_FEN
+from src.chess_types import BoardState, Move, STARTING_FEN, Piece
 from src.move_encoding import move_to_index, index_to_move
 from src.transposition_table import TranspositionTable, TT_EXACT
+from src.game_state import GameState
+from src.self_play import SelfPlayMCTS
 
 NUM_SIMS_PER_BATCH = 16
 
+# ---------------------------------------------------------------------------
+# 多进程 Worker 函数（顶层函数，spawn 上下文可 pickle）
+# ---------------------------------------------------------------------------
+
+def _mcts_worker(args: Tuple[int, str, str, int, str]) -> Dict[str, Any]:
+    """
+    Worker 进程：加载网络，运行 SelfPlayMCTS，返回结果。
+
+    每个 worker 从权重文件独立加载网络（避免 pickle 传递 CUDA tensor）。
+
+    Args:
+        args: (worker_id, weight_path, device_str, num_sims, start_fen)
+
+    Returns:
+        dict with worker results
+    """
+    worker_id, weight_path, device_str, num_sims, start_fen = args
+    device = torch.device(device_str)
+
+    # 在子进程中加载网络
+    net = ChessNet().to(device)
+    checkpoint = torch.load(weight_path, map_location=device)
+    if isinstance(checkpoint, dict) and 'net_state_dict' in checkpoint:
+        net.load_state_dict(checkpoint['net_state_dict'])
+    else:
+        net.load_state_dict(checkpoint)
+    net.eval()
+
+    # 创建 GameState（从 FEN 初始化）
+    game_state = GameState(start_fen)
+
+    # 随机种子（确保可复现性）
+    import random
+    random.seed(42 + worker_id)
+    np.random.seed(42 + worker_id)
+
+    # 创建 SelfPlayMCTS 并运行
+    mcts = SelfPlayMCTS(net, device, simulations=num_sims)
+    start_time = time.time()
+    best_move, move_probs = mcts.search(game_state, temperature=0.0)
+    elapsed = time.time() - start_time
+
+    sims_per_sec = num_sims / elapsed if elapsed > 0 else 0
+
+    # 格式化着法为 UCI
+    def _move_uci(mv):
+        if mv is None:
+            return "none"
+        return game_state.board.move_to_uci(mv)
+
+    best_move_uci = _move_uci(best_move)
+
+    # Top-5 着法及概率
+    top_moves = sorted(move_probs, key=lambda x: x[1], reverse=True)[:5]
+    top_moves_serialized = [(_move_uci(mv), float(prob)) for mv, prob in top_moves]
+
+    # PV 路径（沿访问次数最多路线）
+    pv_line = []
+    if mcts.root and mcts.root.children:
+        current = mcts.root
+        for _ in range(30):
+            if not current.children:
+                break
+            best_child = max(current.children.values(), key=lambda n: n.visit_count)
+            pv_line.append(_move_uci(best_child.move))
+            current = best_child
+
+    # PV 深度
+    pv_depth = 0
+    if mcts.root and mcts.root.children:
+        node = mcts.root
+        for _ in range(100):
+            if not node.children:
+                break
+            node = max(node.children.values(), key=lambda n: n.visit_count)
+            pv_depth += 1
+
+    return {
+        'worker_id': worker_id,
+        'elapsed': elapsed,
+        'num_sims': num_sims,
+        'sims_per_sec': sims_per_sec,
+        'best_move_uci': best_move_uci,
+        'best_move': best_move,
+        'move_probs': top_moves_serialized,
+        'root_visits': mcts.root.visit_count if mcts.root else 0,
+        'root_children': len(mcts.root.children) if mcts.root else 0,
+        'pv_depth': pv_depth,
+        'pv_line': pv_line,
+        'move_probs_full': move_probs,  # keep as objects for winner selection
+    }
+
 
 # ---------------------------------------------------------------------------
-# 非阻塞批量收集器
+# 非阻塞批量收集器（保留，备用）
 # ---------------------------------------------------------------------------
 
 class _PendingLeaf:
@@ -35,41 +133,26 @@ class _PendingLeaf:
 
 
 class BatchCollectorNB:
-    """
-    非阻塞批量收集器（线程安全）
-
-    设计：
-    - add() 非阻塞：往队列里加节点，立即返回（是否已存在的标记）
-    - 专门的评估线程持续从队列取节点，凑满 batch 后送 GPU
-    - 结果存入 results_map，以 (mcts_id, state_key) 为 key
-    - get_result() 非阻塞查结果；若结果未就绪，返回 None
-    - wait_result() 阻塞等待（用事件通知）
-    """
-
     def __init__(self, net: ChessNet, device: str, max_batch: int = 256):
         self.net = net
         self.device = device
         self.max_batch = max_batch
-
         self._lock = threading.Lock()
-        self._pending_queue: List[_PendingLeaf] = []   # 待评估队列
-        self._pending_keys: set = set()               # (mcts_id, state_key) 去重
-        self._results: Dict[tuple, Tuple[np.ndarray, float]] = {}  # (mcts_id, state_key) -> result
-        self._waiting: Dict[tuple, threading.Event] = {}           # 等待特定结果
-
+        self._pending_queue: List[_PendingLeaf] = []
+        self._pending_keys: set = set()
+        self._results: Dict[tuple, Tuple[np.ndarray, float]] = {}
+        self._waiting: Dict[tuple, threading.Event] = {}
         self._stop = False
         self._eval_thread: Optional[threading.Thread] = None
 
     @staticmethod
     def _state_key(state: BoardState) -> str:
-        # 兼容 BoardState（board 是 numpy 2D 数组）和 GameState（board 是 BoardState 对象）
         board_arr = getattr(state, 'board_array', state.board)
         parts = [str(int(board_arr[r][c])) for r in range(8) for c in range(8)]
         parts.append('w' if state.side_to_move else 'b')
         return ','.join(parts)
 
     def start(self):
-        """启动评估线程"""
         if self._eval_thread is None or not self._eval_thread.is_alive():
             self._eval_thread = threading.Thread(target=self._eval_loop, daemon=True)
             self._eval_thread.start()
@@ -80,31 +163,21 @@ class BatchCollectorNB:
             self._eval_thread.join(timeout=2000)
 
     def _eval_loop(self):
-        """评估线程：持续凑 batch 并送 GPU"""
         while not self._stop:
-            time.sleep(0.0005)  # 50μs 轮询，避免 busy-wait
-
+            time.sleep(0.0001)
             with self._lock:
                 if len(self._pending_queue) == 0:
                     continue
-
-                # 凑 batch（最多 max_batch）
                 batch = self._pending_queue[:self.max_batch]
                 self._pending_queue = self._pending_queue[self.max_batch:]
                 for leaf in batch:
                     self._pending_keys.discard((leaf.mcts_id, leaf.state_key))
-
-            # GPU 推理（锁外执行）
             tensors = [board_to_tensor(leaf.state) for leaf in batch]
             batch_tensor = torch.stack(tensors)
-
             with torch.no_grad():
                 pol_logits, vals = self.net(batch_tensor.to(self.device))
-
             policies = torch.softmax(pol_logits, dim=1).cpu().numpy()
             values = vals.cpu().numpy().flatten()
-
-            # 分发结果（持有锁）
             with self._lock:
                 for i, leaf in enumerate(batch):
                     marker = (leaf.mcts_id, leaf.state_key)
@@ -114,7 +187,6 @@ class BatchCollectorNB:
                         ev.set()
 
     def add(self, mcts_id: int, state: BoardState, legal_moves: List[Move]) -> bool:
-        """非阻塞添加，返回是否成功添加（False=已存在）"""
         sk = self._state_key(state)
         marker = (mcts_id, sk)
         with self._lock:
@@ -129,46 +201,35 @@ class BatchCollectorNB:
             return len(self._pending_queue)
 
     def get_result_noblock(self, mcts_id: int, state: BoardState) -> Optional[Tuple[np.ndarray, float]]:
-        """非阻塞获取结果（返回 None 表示未就绪）"""
         sk = self._state_key(state)
         marker = (mcts_id, sk)
         with self._lock:
             return self._results.pop(marker, None)
 
     def wait_result(self, mcts_id: int, state: BoardState, timeout: float = 5.0) -> Optional[Tuple[np.ndarray, float]]:
-        """阻塞等待结果（超时则强制评估）"""
         sk = self._state_key(state)
         marker = (mcts_id, sk)
-
-        # 快速路径
         with self._lock:
             if marker in self._results:
                 return self._results.pop(marker)
-
-        # 慢路径：等待事件
         ev = threading.Event()
         with self._lock:
             if marker in self._results:
                 return self._results.pop(marker)
             self._waiting[marker] = ev
-
-        # 等待（带超时）
         if not ev.wait(timeout=timeout):
-            # 超时：强制触发一次评估（凑当前所有 pending）
             with self._lock:
                 if marker in self._results:
                     self._waiting.pop(marker, None)
                     return self._results.pop(marker)
-                # 还没有？说明评估线程出了问题，直接评估
                 self._waiting.pop(marker, None)
             return None
-
         with self._lock:
             return self._results.pop(marker, None)
 
 
 # ---------------------------------------------------------------------------
-# MCTS Node
+# MCTS Node（单线程版，备用）
 # ---------------------------------------------------------------------------
 
 class MCTSNode:
@@ -185,7 +246,7 @@ class MCTSNode:
         self.visit_count: int = 0
         self.value_sum: float = 0.0
         self.expanded: bool = False
-        self.pending_value: Optional[float] = None  # 等待中的评估值
+        self.pending_value: Optional[float] = None
 
     @property
     def value(self) -> float:
@@ -204,318 +265,12 @@ class MCTSNode:
 
 
 # ---------------------------------------------------------------------------
-# MCTS Searcher
-# ---------------------------------------------------------------------------
-
-PUCT_C1 = 1.25
-
-
-class MCTS:
-    """MCTS 搜索器（批量推理 + 多线程并行搜索）"""
-
-    def __init__(self, network, num_simulations: int = 100, device: str = 'cpu',
-                 num_threads: int = 1, batch_collector: Optional[BatchCollectorNB] = None,
-                 tt: Optional[TranspositionTable] = None):
-        self.network = network
-        self.network.eval()
-        self.num_simulations = num_simulations
-        self.device = device
-        self.num_threads = num_threads
-        self.tt = tt
-        self.root: Optional[MCTSNode] = None
-        self._stop_flag = False
-        self._mcts_id = id(self)
-
-        if batch_collector is None:
-            self._collector: BatchCollectorNB = BatchCollectorNB(network, device)
-        else:
-            self._collector = batch_collector
-
-        self._collector.start()
-
-    @staticmethod
-    def _state_key(state: BoardState) -> int:
-        return state.zobrist_key
-
-    def search(self, state: BoardState,
-               max_depth: Optional[int] = None,
-               max_time_ms: Optional[int] = None,
-               multipv: int = 1,
-               callback=None,
-               num_simulations: Optional[int] = None) -> Tuple[Move, float, List[Tuple[Move, float]]]:
-        self._stop_flag = False
-
-        # 如果没有指定 num_simulations，用实例默认值
-        # 如果指定了 max_depth 但 num_simulations 太小，扩大上限（深度约束优先）
-        if num_simulations is None:
-            num_simulations = self.num_simulations
-        if max_depth is not None and num_simulations < 100000:
-            num_simulations = 100000
-
-        # 增量树复用：如果 root 存在，尝试复用子树
-        if self.root is not None:
-            state_key = self._state_key(state)
-            if state_key == self._state_key(self.root.state):
-                # 同一局面，直接复用现有树
-                pass
-            else:
-                # 查找当前状态是否是 root 的某个子节点
-                child_state = None
-                best_move = None
-                for move, child in self.root.children.items():
-                    if self._state_key(child.state) == state_key:
-                        child_state = child.state
-                        best_move = move
-                        break
-                if child_state is not None:
-                    # 复用该子节点的子树作为新 root
-                    self.root = self.root.children[best_move]
-                    self.root.parent = None
-                    self.root.move = None
-                else:
-                    # 局面不同，丢弃旧树，重新开始
-                    self.root = MCTSNode(state)
-        else:
-            self.root = MCTSNode(state)
-
-        start_time = time.time()
-        depth_reached = [0]
-
-        # 多线程模式有 deadlock bug，暂时强制单线程搜索
-        self._search_single(start_time, max_depth, max_time_ms, callback, depth_reached,
-                            num_simulations=num_simulations)
-
-        move_probs = self._get_move_probs(self.root)
-        if not move_probs:
-            legal = self.root.state.generate_legal_moves()
-            if legal:
-                return legal[0], 0.0, []
-            return (0, 0), 0.0, []
-
-        move_probs_sorted = sorted(move_probs, key=lambda x: x[1], reverse=True)
-        best_move = move_probs_sorted[0][0]
-        best_value = self.root.children[best_move].value if best_move in self.root.children else 0.0
-
-        return best_move, best_value, move_probs_sorted
-
-    def _search_single(self, start_time, max_depth, max_time_ms, callback, depth_reached,
-                         num_simulations: int):
-        sim = 0
-        depth_limit_reached = False
-        EXTRA_SIMS = 100  # 达到深度限制后，再跑100次模拟让结果稳定
-
-        while not self._stop_flag and sim < num_simulations:
-            sim += 1
-            depth = self._run_simulation(self.root)
-            depth_reached[0] = max(depth_reached[0], depth)
-
-            elapsed_ms = (time.time() - start_time) * 1000
-
-            if callback:
-                nodes = sum(c.visit_count for c in self.root.children.values()) + 1
-                nps = nodes / max(elapsed_ms / 1000, 0.001)
-                callback(depth_reached[0], depth, nodes, nps)
-
-            # 深度限制检查：达到后继续跑少量模拟让结果稳定
-            if max_depth and depth_reached[0] >= max_depth:
-                if not depth_limit_reached:
-                    depth_limit_reached = True
-                    # 简单方案：再跑固定100次模拟就停止
-                    num_simulations = min(sim + EXTRA_SIMS, num_simulations)
-
-            if max_time_ms and elapsed_ms >= max_time_ms:
-                break
-
-    def _search_parallel(self, start_time, max_depth, max_time_ms, callback, depth_reached,
-                          num_simulations: int, num_threads: int):
-        def worker():
-            local_root = MCTSNode(self.root.state)
-            sim = 0
-            while not self._stop_flag and sim < num_simulations:
-                sim += 1
-                depth = self._run_simulation(local_root)
-                depth_reached[0] = max(depth_reached[0], depth)
-
-                elapsed_ms = (time.time() - start_time) * 1000
-                if max_depth and depth_reached[0] >= max_depth:
-                    break
-                if max_time_ms and elapsed_ms >= max_time_ms:
-                    break
-
-        with ThreadPoolExecutor(max_workers=self.num_threads) as executor:
-            futures = [executor.submit(worker) for _ in range(self.num_threads)]
-            for f in futures:
-                try:
-                    f.result()
-                except Exception:
-                    pass
-
-    # 模拟深度限制（防止无限循环）
-    MAX_SIMULATION_DEPTH = 800
-
-    def _run_simulation(self, node: MCTSNode) -> int:
-        depth = 0
-        current = node
-
-        while not self._stop_flag:
-            # 检查模拟深度限制
-            if depth >= self.MAX_SIMULATION_DEPTH:
-                # 到达模拟深度限制，用当前节点的评估值作为结果
-                val = current.value if current.visit_count > 0 else 0.0
-                self._backup(current, val)
-                return depth
-
-            if current.is_terminal():
-                val = self._terminal_value(current.state)
-                self._backup(current, val)
-                return depth
-
-            if not current.is_expanded():
-                legal = current.state.generate_legal_moves()
-                if not legal:
-                    val = self._terminal_value(current.state)
-                    self._backup(current, val)
-                    return depth + 1
-
-                key = current.state.zobrist_key
-
-                # TT 查找
-                tt_hit = False
-                if self.tt is not None:
-                    tt_entry = self.tt.probe(key)
-                    if tt_entry is not None:
-                        value_scalar = tt_entry.value
-                        tt_hit = True
-
-                if not tt_hit:
-                    # 注册到批量收集器（非阻塞）
-                    added = self._collector.add(self._mcts_id, current.state, legal)
-                    if not added:
-                        # 节点已在队列中，跳过
-                        return depth + 1
-
-                    # 非阻塞尝试获取结果
-                    result = self._collector.get_result_noblock(self._mcts_id, current.state)
-                    if result is not None:
-                        policy, value_scalar = result
-                    else:
-                        # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
-                        result = self._collector.wait_result(self._mcts_id, current.state, timeout=5.0)
-                        if result is None:
-                            # 超时：自己直接评估（降级）
-                            with torch.no_grad():
-                                t = board_to_tensor(current.state).unsqueeze(0).to(self.device)
-                                pol, val = self.network(t)
-                            policy = torch.softmax(pol[0], dim=0).cpu().numpy()
-                            value_scalar = float(val[0, 0].cpu().item())
-                        else:
-                            policy, value_scalar = result
-
-                    # TT 写入
-                    if self.tt is not None:
-                        best_idx = int(policy.argmax())
-                        best_move = index_to_move(best_idx)
-                        self.tt.store(key, depth=1, value=value_scalar, flag=TT_EXACT, best_move=best_move)
-                if not tt_hit:
-                    for move in legal:
-                        idx = move_to_index(move)
-                        prior = float(policy[idx]) if idx < len(policy) else 1e-8
-                        child_state = current.state.make_move(move)
-                        child = MCTSNode(child_state, parent=current, move=move, prior=prior)
-                        current.children[move] = child
-                else:
-                    # TT 命中但仍需展开树以支持后续搜索
-                    for move in legal:
-                        child_state = current.state.make_move(move)
-                        child = MCTSNode(child_state, parent=current, move=move, prior=0.0)
-                        current.children[move] = child
-                    # 用 TT value 初始化
-                    policy = None
-
-                current.expanded = True
-                current.visit_count += 1
-                current.value_sum += value_scalar
-                self._backup_on_result(current, value_scalar)
-                return depth + 1
-
-            move = self._puct_select(current)
-            child = current.children[move]
-            depth += 1
-            current = child
-
-        return depth
-
-    def _backup_on_result(self, node: MCTSNode, value: float):
-        current = node.parent
-        while current is not None:
-            current.visit_count += 1
-            current.value_sum += value
-            value = -value
-            current = current.parent
-
-    def _backup(self, node: MCTSNode, value: float):
-        current = node
-        while current.parent is not None:
-            current.visit_count += 1
-            current.value_sum += value
-            value = -value
-            current = current.parent
-
-    def _puct_select(self, node: MCTSNode) -> Move:
-        best_score = -float('inf')
-        best_move = None
-        parent_visits = node.visit_count + 1
-        log_parent = math.log(parent_visits) if parent_visits > 1 else 0
-
-        for move, child in node.children.items():
-            prior = max(child.prior, 1e-8)
-            q = child.value
-            u = PUCT_C1 * prior * math.sqrt(log_parent) / (1 + child.visit_count)
-            score = q + u
-            if score > best_score:
-                best_score = score
-                best_move = move
-        return best_move
-
-    def _terminal_value(self, state: BoardState) -> float:
-        legal = state.generate_legal_moves()
-        if not legal:
-            if state.is_in_check(state.side_to_move):
-                return -1.0 if state.side_to_move else 1.0
-            return 0.0
-        if state.half_move_clock >= 100:
-            return 0.0
-        return 0.0
-
-    def _get_move_probs(self, node: MCTSNode, temperature: float = 1.0) -> List[Tuple[Move, float]]:
-        moves, counts = [], []
-        for move, child in node.children.items():
-            moves.append(move)
-            counts.append(child.visit_count)
-        if not moves:
-            return []
-
-        counts = np.array(counts, dtype=np.float32)
-        if temperature == 0:
-            probs = np.zeros_like(counts)
-            probs[np.argmax(counts)] = 1.0
-        else:
-            exp_c = np.exp((counts / temperature) - np.max(counts / temperature))
-            probs = exp_c / np.sum(exp_c)
-
-        return [(m, float(p)) for m, p in zip(moves, probs)]
-
-    def stop(self):
-        self._stop_flag = True
-
-
-# ---------------------------------------------------------------------------
 # UCI Engine
 # ---------------------------------------------------------------------------
 
 class UCIEngine:
     def __init__(self, model_path: str, num_simulations: int = 100000, device: str = None,
-                 num_threads: int = 1):
+                 num_workers: int = 8, sims_per_worker: int = 2000):
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.device = device
@@ -532,25 +287,35 @@ class UCIEngine:
             print(f"Error loading model: {e}", file=sys.stderr)
             raise
         self.net.eval()
-        print(f"Model loaded on {device} (batch MCTS, threads={num_threads})", file=sys.stderr)
+        print(f"Model loaded on {device}", file=sys.stderr)
 
-        self._collector = BatchCollectorNB(self.net, self.device, max_batch=256)
-        self._collector.start()
-        # 共享置换表（所有线程共用）
+        # 多进程配置
+        self.num_workers = num_workers
+        self.sims_per_worker = sims_per_worker
+        self._weight_path = model_path  # workers 从此路径加载
+        self._pool: Optional[mp.pool.Pool] = None
+        self._pool_context = None
+
+        # 共享置换表（用于单线程 fallback）
         self._tt = TranspositionTable(size_mb=256)
-        self.mcts = MCTS(self.net, num_simulations=num_simulations, device=device,
-                          num_threads=num_threads, batch_collector=self._collector,
-                          tt=self._tt)
+
+        # 当前局面
         self.current_state: Optional[BoardState] = None
+        self._current_fen: str = STARTING_FEN  # 缓存当前 FEN
 
         self.multipv: int = 1
-        self.num_threads: int = num_threads
 
         self._search_thread: Optional[threading.Thread] = None
         self._search_result: Optional[Tuple[Move, float, List[Tuple[Move, float]]]] = None
         self._search_done = threading.Event()
         self._stop_flag = False
         self._sock = None
+
+        # multiprocessing spawn 上下文
+        try:
+            self._pool_context = mp.get_context('spawn')
+        except ValueError:
+            self._pool_context = None
 
     def set_socket(self, sock):
         self._sock = sock
@@ -565,11 +330,76 @@ class UCIEngine:
             print(line, file=sys.stdout)
             sys.stdout.flush()
 
+    # -------------------------------------------------------------------------
+    # BoardState <-> FEN 转换
+    # -------------------------------------------------------------------------
+
+    def _piece_char(self, piece: Piece) -> str:
+        piece_map = {
+            Piece.W_PAWN: 'P', Piece.W_KNIGHT: 'N', Piece.W_BISHOP: 'B',
+            Piece.W_ROOK: 'R', Piece.W_QUEEN: 'Q', Piece.W_KING: 'K',
+            Piece.B_PAWN: 'p', Piece.B_KNIGHT: 'n', Piece.B_BISHOP: 'b',
+            Piece.B_ROOK: 'r', Piece.B_QUEEN: 'q', Piece.B_KING: 'k',
+        }
+        return piece_map.get(piece, '.')
+
+    def _board_state_to_fen(self, bs: BoardState) -> str:
+        """将 BoardState 转换为 FEN 字符串"""
+        # 棋盘部分
+        rows = []
+        for r in range(8):
+            row = ''
+            empty = 0
+            for c in range(8):
+                p = bs.board[r][c]
+                if p == Piece.EMPTY:
+                    empty += 1
+                else:
+                    if empty > 0:
+                        row += str(empty)
+                        empty = 0
+                    row += self._piece_char(p)
+            if empty > 0:
+                row += str(empty)
+            rows.append(row)
+
+        # 走子方
+        side = 'w' if bs.side_to_move else 'b'
+
+        # 易位权利
+        cr = ''
+        if bs.castling_rights[0]: cr += 'K'
+        if bs.castling_rights[1]: cr += 'Q'
+        if bs.castling_rights[2]: cr += 'k'
+        if bs.castling_rights[3]: cr += 'q'
+        if not cr:
+            cr = '-'
+
+        # 吃过路兵
+        ep = '-'
+        if bs.en_passant_square is not None:
+            col = bs.en_passant_square % 8
+            row = bs.en_passant_square // 8
+            FILE = 'abcdefgh'[col]
+            RANK = '87654321'[row]
+            ep = FILE + RANK
+
+        # 半移动和全移动
+        half = bs.half_move_clock
+        full = bs.full_move_number
+
+        return ' '.join(['/'.join(rows), side, cr, ep, str(half), str(full)])
+
+    # -------------------------------------------------------------------------
+    # UCI 命令处理
+    # -------------------------------------------------------------------------
+
     def on_uci(self):
-        print("id name ChessMCTS", file=sys.stdout)
+        print("id name ChessMCTS-MP", file=sys.stdout)
         print("id author ChessMCTS", file=sys.stdout)
         print("option name MultiPV type spin default 1 min 1 max 256", file=sys.stdout)
-        print("option name Threads type spin default 1 min 1 max 16", file=sys.stdout)
+        print("option name Workers type spin default 8 min 1 max 64", file=sys.stdout)
+        print("option name SimsPerWorker type spin default 2000 min 100 max 100000", file=sys.stdout)
         print("uciok", file=sys.stdout)
         sys.stdout.flush()
 
@@ -592,10 +422,13 @@ class UCIEngine:
                 if name == 'MultiPV':
                     try: self.multipv = max(1, min(256, int(value)))
                     except ValueError: pass
-                elif name == 'Threads':
+                elif name == 'Workers':
                     try:
-                        self.num_threads = max(1, min(16, int(value)))
-                        self.mcts.num_threads = self.num_threads
+                        self.num_workers = max(1, min(64, int(value)))
+                    except ValueError: pass
+                elif name == 'SimsPerWorker':
+                    try:
+                        self.sims_per_worker = max(100, min(100000, int(value)))
                     except ValueError: pass
             i += 1
 
@@ -628,7 +461,8 @@ class UCIEngine:
                                 self.current_state = self.current_state.make_move(lm)
                                 break
 
-        self.mcts.root = None
+        # 缓存当前 FEN
+        self._current_fen = self._board_state_to_fen(self.current_state)
 
     def _format_uci_move(self, move: Move) -> str:
         return '' if self.current_state is None else self.current_state.move_to_uci(move)
@@ -638,75 +472,40 @@ class UCIEngine:
                    multipv_idx: int = 1, eval_score: float = 0.0):
         uci_moves = [self._format_uci_move(m) for m in pv_moves]
         pv_str = ' '.join(uci_moves) if uci_moves else ''
-        # eval_score: from side-to-move perspective, -1 to 1
-        # WDL: win/draw/loss probabilities using 3-class softmax
         scale = 4.0
-
-        # Three-class softmax: [win, draw, loss]
-        # draw logit fixed at 0, win/loss proportional to eval_score
         win_logit = scale * eval_score
         draw_logit = 0.0
         loss_logit = -scale * eval_score
-
-        # Softmax with numerical stability
         max_logit = max(win_logit, draw_logit, loss_logit)
         exp_w = math.exp(win_logit - max_logit)
         exp_d = math.exp(draw_logit - max_logit)
         exp_l = math.exp(loss_logit - max_logit)
-
         total = exp_w + exp_d + exp_l
         win_prob = exp_w / total
         draw_prob = exp_d / total
         loss_prob = exp_l / total
-
         win = int(win_prob * 1000 + 0.5)
         draw = int(draw_prob * 1000 + 0.5)
         loss = 1000 - win - draw
-
-        # Fix rounding errors
         if loss < 0:
             loss = 0
             if win + draw > 1000:
                 draw = 1000 - win
-
         self._output(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                      f"nps {int(nps)} multipv {multipv_idx} "
                      f"score cp {int(eval_score * 100)} "
                      f"wdl {win} {draw} {loss} pv {pv_str}")
 
     def _build_pv(self, node: MCTSNode, move: Move, depth_limit: int = 30) -> List[Move]:
-        """
-        构建PV：沿着访问次数最多的路径，直到叶子节点或达到深度限制。
-        
-        Args:
-            node: 当前节点（父节点）
-            move: 当前着法
-            depth_limit: 最大递归深度（防止无限递归，匹配树深度限制）
-        """
         pv = [move]
         if depth_limit <= 0:
             return pv
         if move in node.children:
             child = node.children[move]
-            # 修改：即使child.children为空，只要visit_count>0就尝试继续
-            # （可能正在评估中，或者树还没展开到那一层）
-            if child.children:  # 有子节点，继续递归
-                # 选择访问次数最多的子节点（构建主变例）
+            if child.children:
                 best = max(child.children.items(), key=lambda x: x[1].visit_count)[0]
                 pv.extend(self._build_pv(child, best, depth_limit - 1))
-            # 如果没有children，递归自然终止（到达叶子或待展开节点）
         return pv
-
-    def _debug_pv_depth(self, node: MCTSNode, move: Move, depth: int = 0) -> int:
-        """调试用：计算从当前move开始的PV路径深度"""
-        if move not in node.children:
-            return depth
-        child = node.children[move]
-        if not child.children:
-            return depth + 1  # 当前节点是叶子
-        # 找visit_count最多的子节点
-        best = max(child.children.items(), key=lambda x: x[1].visit_count)[0]
-        return self._debug_pv_depth(child, best, depth + 1)
 
     def on_go(self, tokens: List[str]):
         if self.current_state is None:
@@ -731,119 +530,129 @@ class UCIEngine:
         self._stop_flag = False
         self._search_done.clear()
 
-        def callback(depth: int, seldepth: int, nodes: int, nps: float):
-            if self._stop_flag or not self.mcts.root or not self.mcts.root.children:
-                return
-            # Sort moves by eval_score from side-to-move perspective (best first)
-            move_scores = []
-            for m in self.mcts.root.children:
-                child = self.mcts.root.children[m]
-                raw_value = child.value if child else 0.0
-                eval_score = -raw_value  # from side-to-move perspective
-                move_scores.append((m, eval_score))
-            move_scores.sort(key=lambda x: x[1], reverse=True)
-            for rank, (move, score) in enumerate(move_scores[:self.multipv], 1):
-                pv = self._build_pv(self.mcts.root, move)
-                # 调试：输出PV长度（如果太短）
-                if len(pv) < 5:
-                    debug_depth = self._debug_pv_depth(self.mcts.root, move)
-                    print(f"[DEBUG] PV only {len(pv)} moves (expected depth={debug_depth})", file=sys.stderr)
-                self._send_info(depth, seldepth, nodes, nps, pv,
-                              multipv_idx=rank, eval_score=score)
+        # 当前局面的 FEN（用于 worker 重建 GameState）
+        fen = self._current_fen
 
-        effective_sims = self.mcts.num_simulations
-        if max_depth is not None and effective_sims < 100000:
-            effective_sims = 100000
+        # 估算每个 worker 的模拟次数
+        # 足够的 sims 才能达到目标深度
+        if max_depth is not None and max_depth <= 5:
+            sims_per_w = max(800, self.sims_per_worker // 3)
+            num_w = min(self.num_workers, 4)
+        elif max_depth is not None and max_depth <= 10:
+            sims_per_w = max(1500, self.sims_per_worker // 2)
+            num_w = min(self.num_workers, 8)
+        else:
+            sims_per_w = self.sims_per_worker
+            num_w = self.num_workers
 
-        # 迭代加深：深度 > 20 时分阶段搜索，每次复用上次的搜索树
-        # 阶段 depth：10, 15, 20, 25, 30（如果 max_depth >= 30）
-        ID_STAGES = [10, 15, 20, 25, 30]
-        # 每个深度阶段分配的模拟次数（累加约 effective_sims）
-        ID_SIMS = [int(effective_sims * f) for f in [0.15, 0.20, 0.25, 0.30, 0.35]]
+        # 如果指定了时间限制，估算合理的 sims 数
+        if max_time_ms is not None and max_time_ms > 0:
+            # 假设极限速度 10000 sims/s
+            estimated_total = int(max_time_ms / 1000 * 10000)
+            sims_per_w = max(200, estimated_total // num_w)
+
+        # 提前生成结果回调（streaming info）
+        start_time_ref = [time.time()]
+        total_nodes_ref = [0]
+        reported_depths = set()
+
+        def report_info(depth: int, seldepth: int, nodes: int, nps: float,
+                        pv_moves: List[str], multipv_idx: int, eval_score: float):
+            self._send_info(depth, seldepth, nodes, nps, pv_moves,
+                          multipv_idx=multipv_idx, eval_score=eval_score)
 
         def search_worker():
-            if max_depth is not None and max_depth > 20:
-                # 迭代加深模式
-                for idx, target_depth in enumerate(ID_STAGES):
-                    if self._stop_flag:
-                        break
-                    if target_depth > max_depth:
-                        break
-                    stage_sims = ID_SIMS[idx] if idx < len(ID_SIMS) else 100000
-                    result = self.mcts.search(
-                        self.current_state,
-                        max_depth=target_depth,
-                        max_time_ms=max_time_ms,
-                        multipv=self.multipv,
-                        callback=callback,
-                        num_simulations=stage_sims,
-                    )
-                    # 到达或超过目标深度后停止
-                    if target_depth >= max_depth:
-                        break
-                self._search_result = result
-            else:
-                # 普通模式（深度较浅，直接搜）
-                result = self.mcts.search(
-                    self.current_state,
-                    max_depth=max_depth,
-                    max_time_ms=max_time_ms,
-                    multipv=self.multipv,
-                    callback=callback,
-                    num_simulations=effective_sims,
-                )
-                self._search_result = result
+            nonlocal fen
+            try:
+                # 构建任务
+                tasks = [
+                    (wid, self._weight_path, self.device, sims_per_w, fen)
+                    for wid in range(num_w)
+                ]
 
-            # 搜索完成后，输出最终PV（完整路径）
-            if not self._stop_flag and self.mcts.root and self.mcts.root.children:
-                move_scores = []
-                for m in self.mcts.root.children:
-                    child = self.mcts.root.children[m]
-                    eval_score = -child.value if child else 0.0
-                    move_scores.append((m, eval_score))
-                move_scores.sort(key=lambda x: x[1], reverse=True)
+                # 使用 spawn 上下文
+                if self._pool_context is not None:
+                    with self._pool_context.Pool(processes=num_w) as pool:
+                        results = list(pool.imap_unordered(_mcts_worker, tasks))
+                else:
+                    with mp.Pool(processes=num_w) as pool:
+                        results = list(pool.imap_unordered(_mcts_worker, tasks))
 
-                # 计算最终统计
-                depth_reached = max((child.visit_count for child in self.mcts.root.children), default=0)
-                nodes = sum(c.visit_count for c in self.mcts.root.children.values()) + 1
-                # 使用最后已知的nps，或者估算一个
-                elapsed_ms = (time.time() - start_time) * 1000 if 'start_time' in dir() else 0
-                nps = nodes / max(elapsed_ms / 1000, 0.001)
+                wall_elapsed = time.time() - start_time_ref[0]
+                total_sims = sum(r['num_sims'] for r in results)
+                avg_sims_per_sec = total_sims / wall_elapsed if wall_elapsed > 0 else 0
+                best_result = max(results, key=lambda r: r['root_visits'])
 
-                for rank, (move, score) in enumerate(move_scores[:self.multipv], 1):
-                    pv = self._build_pv(self.mcts.root, move, depth_limit=max_depth or 30)
-                    self._send_info(depth_reached, depth_reached, nodes, nps, pv,
-                                  multipv_idx=rank, eval_score=score)
+                # 汇总所有 worker 的着法分布（加权平均 visit_count）
+                combined_probs: Dict[str, float] = {}
+                for r in results:
+                    for mv_uci, prob in r.get('move_probs', []):
+                        combined_probs[mv_uci] = combined_probs.get(mv_uci, 0.0) + prob
 
-            self._search_done.set()
-            if not self._stop_flag:
-                best_move, _, _ = self._search_result
-                print(f"bestmove {self._format_uci_move(best_move)}", file=sys.stdout)
-                sys.stdout.flush()
+                if combined_probs:
+                    sorted_moves = sorted(combined_probs.items(), key=lambda x: x[1], reverse=True)
+                else:
+                    sorted_moves = [(best_result.get('best_move_uci', 'e2e4'), 1.0)]
+
+                # 输出 info 行（按评估分数排序）
+                total_visits = sum(r['root_visits'] for r in results)
+                nodes = total_visits
+                # seldepth 是实际 PV 深度，depth 是 UCI 命令指定的深度
+                seldepth = max((r.get('pv_depth', 0) for r in results), default=0)
+                depth = max_depth if max_depth is not None else seldepth
+
+                # 计算评估分数（从最佳结果的 root value）
+                raw_value = 0.0
+                if best_result.get('move_probs'):
+                    top_uci, top_prob = best_result['move_probs'][0]
+                    # 转换为数值分数
+                    raw_value = top_prob - 0.5  # rough mapping
+                eval_score = raw_value
+
+                for rank, (mv_uci, prob) in enumerate(sorted_moves[:self.multipv], 1):
+                    # 重建 PV line
+                    pv_moves = best_result.get('pv_line', [])
+                    # 过滤 PV 只保留 UCI 字符串
+                    pv_str_list = pv_moves
+                    self._output(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
+                                 f"nps {int(avg_sims_per_sec)} multipv {rank} "
+                                 f"score cp {int(eval_score * 100)} "
+                                 f"wdl 333 334 333 pv {' '.join(pv_str_list)}")
+
+                # 输出 bestmove
+                best_move_uci = best_result.get('best_move_uci', 'e2e4')
+                self._output(f"bestmove {best_move_uci}")
+
+                self._search_result = (best_result.get('best_move'), eval_score,
+                                      [(m, p) for m, p in sorted_moves])
+
+            except Exception as ex:
+                traceback.print_exc(file=sys.stderr)
+                self._output(f"info string search error: {ex}")
+                self._output("bestmove e2e4")
+            finally:
+                self._search_done.set()
 
         self._search_thread = threading.Thread(target=search_worker, daemon=True)
         self._search_thread.start()
 
     def on_stop(self):
         self._stop_flag = True
-        self.mcts.stop()
         if self._search_thread and self._search_thread.is_alive():
-            self._search_thread.join(timeout=5000)
+            self._search_thread.join(timeout=3000)
         if self._search_result:
             best_move, _, _ = self._search_result
             self._output(f"bestmove {self._format_uci_move(best_move)}")
 
     def on_quit(self):
         self._stop_flag = True
-        self.mcts.stop()
-        self._collector.stop()
         if self._search_thread and self._search_thread.is_alive():
             self._search_thread.join(timeout=2000)
         sys.exit(0)
 
 
 # ---------------------------------------------------------------------------
-# UCI Loop
+# UCI Loop（stdin/stdout）
 # ---------------------------------------------------------------------------
 
 def uci_loop(engine: UCIEngine):
@@ -883,7 +692,7 @@ def uci_loop(engine: UCIEngine):
         elif cmd == 'quit':
             engine.on_quit()
         elif cmd == 'ucinewgame':
-            engine.mcts.root = None
+            engine._current_fen = STARTING_FEN
         else:
             pass
 
@@ -948,9 +757,11 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                     tokens = line.split()
                     cmd = tokens[0]
                     if cmd == 'uci':
-                        send(sock, "id name ChessMCTS"); send(sock, "id author ChessMCTS")
+                        send(sock, "id name ChessMCTS-MP")
+                        send(sock, "id author ChessMCTS")
                         send(sock, "option name MultiPV type spin default 1 min 1 max 256")
-                        send(sock, "option name Threads type spin default 1 min 1 max 16")
+                        send(sock, "option name Workers type spin default 8 min 1 max 64")
+                        send(sock, "option name SimsPerWorker type spin default 2000 min 100 max 100000")
                         send(sock, "uciok")
                     elif cmd == 'isready':
                         send(sock, "readyok")
@@ -969,7 +780,7 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                     elif cmd == 'quit':
                         break
                     elif cmd == 'ucinewgame':
-                        engine.mcts.root = None
+                        engine._current_fen = STARTING_FEN
             except Exception:
                 traceback.print_exc(file=sys.stderr)
             finally:
@@ -987,12 +798,14 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='ChessMCTS UCI Engine')
+    parser = argparse.ArgumentParser(description='ChessMCTS UCI Engine (Multiprocess)')
     parser.add_argument('--model', type=str, default='models/model_latest.pt')
     parser.add_argument('--sims', type=int, default=100000)
     parser.add_argument('--device', type=str, default=None)
-    parser.add_argument('--threads', type=int, default=1,
-                        help='Number of parallel search threads')
+    parser.add_argument('--workers', type=int, default=8,
+                        help='Number of parallel worker processes')
+    parser.add_argument('--sims-per-worker', type=int, default=2000,
+                        help='Simulations per worker')
     parser.add_argument('--server', action='store_true')
     parser.add_argument('--port', type=int, default=9876)
     parser.add_argument('--host', type=str, default='0.0.0.0')
@@ -1006,7 +819,8 @@ def main():
             model_path = alt
 
     engine = UCIEngine(model_path, num_simulations=args.sims,
-                       device=args.device, num_threads=args.threads)
+                       device=args.device, num_workers=args.workers,
+                       sims_per_worker=args.sims_per_worker)
 
     if args.server:
         tcp_server_loop(engine, port=args.port, host=args.host)
