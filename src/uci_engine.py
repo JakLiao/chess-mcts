@@ -297,8 +297,11 @@ class MCTS:
         return best_move, best_value, move_probs_sorted
 
     def _search_single(self, start_time, max_depth, max_time_ms, callback, depth_reached,
-                        num_simulations: int):
+                         num_simulations: int):
         sim = 0
+        depth_limit_reached = False
+        EXTRA_SIMS = 100  # 达到深度限制后，再跑100次模拟让结果稳定
+
         while not self._stop_flag and sim < num_simulations:
             sim += 1
             depth = self._run_simulation(self.root)
@@ -311,8 +314,13 @@ class MCTS:
                 nps = nodes / max(elapsed_ms / 1000, 0.001)
                 callback(depth_reached[0], depth, nodes, nps)
 
+            # 深度限制检查：达到后继续跑少量模拟让结果稳定
             if max_depth and depth_reached[0] >= max_depth:
-                break
+                if not depth_limit_reached:
+                    depth_limit_reached = True
+                    # 简单方案：再跑固定100次模拟就停止
+                    num_simulations = min(sim + EXTRA_SIMS, num_simulations)
+
             if max_time_ms and elapsed_ms >= max_time_ms:
                 break
 
@@ -340,11 +348,21 @@ class MCTS:
                 except Exception:
                     pass
 
+    # 模拟深度限制（防止无限循环）
+    MAX_SIMULATION_DEPTH = 800
+
     def _run_simulation(self, node: MCTSNode) -> int:
         depth = 0
         current = node
 
         while not self._stop_flag:
+            # 检查模拟深度限制
+            if depth >= self.MAX_SIMULATION_DEPTH:
+                # 到达模拟深度限制，用当前节点的评估值作为结果
+                val = current.value if current.visit_count > 0 else 0.0
+                self._backup(current, val)
+                return depth
+
             if current.is_terminal():
                 val = self._terminal_value(current.state)
                 self._backup(current, val)
@@ -619,27 +637,30 @@ class UCIEngine:
         uci_moves = [self._format_uci_move(m) for m in pv_moves]
         pv_str = ' '.join(uci_moves) if uci_moves else ''
         # eval_score: from side-to-move perspective, -1 to 1
-        # WDL: win/draw/loss probabilities for side to move
-        slope = 4.0
+        # WDL: win/draw/loss probabilities using 3-class softmax
+        scale = 4.0
 
-        # Use sigmoid to convert eval_score to win probability
-        # win_prob = P(side to move wins)
-        win_prob = 1.0 / (1.0 + math.exp(-slope * eval_score))
-        # loss_prob = P(side to move loses) = P(opponent wins)
-        loss_prob = 1.0 / (1.0 + math.exp(slope * eval_score))
-        # draw_prob: ensure non-negative
-        draw_prob = max(0.0, 1.0 - win_prob - loss_prob)
+        # Three-class softmax: [win, draw, loss]
+        # draw logit fixed at 0, win/loss proportional to eval_score
+        win_logit = scale * eval_score
+        draw_logit = 0.0
+        loss_logit = -scale * eval_score
 
-        # Normalize to ensure sum = 1
-        total = win_prob + draw_prob + loss_prob
-        if total > 0:
-            win_prob /= total
-            loss_prob /= total
-            draw_prob /= total
+        # Softmax with numerical stability
+        max_logit = max(win_logit, draw_logit, loss_logit)
+        exp_w = math.exp(win_logit - max_logit)
+        exp_d = math.exp(draw_logit - max_logit)
+        exp_l = math.exp(loss_logit - max_logit)
+
+        total = exp_w + exp_d + exp_l
+        win_prob = exp_w / total
+        draw_prob = exp_d / total
+        loss_prob = exp_l / total
 
         win = int(win_prob * 1000 + 0.5)
         draw = int(draw_prob * 1000 + 0.5)
         loss = 1000 - win - draw
+
         # Fix rounding errors
         if loss < 0:
             loss = 0
@@ -651,13 +672,39 @@ class UCIEngine:
                      f"score cp {int(eval_score * 100)} "
                      f"wdl {win} {draw} {loss} pv {pv_str}")
 
-    def _build_pv(self, node: MCTSNode, move: Move) -> List[Move]:
+    def _build_pv(self, node: MCTSNode, move: Move, depth_limit: int = 30) -> List[Move]:
+        """
+        构建PV：沿着访问次数最多的路径，直到叶子节点或达到深度限制。
+        
+        Args:
+            node: 当前节点（父节点）
+            move: 当前着法
+            depth_limit: 最大递归深度（防止无限递归，匹配树深度限制）
+        """
         pv = [move]
-        if move in node.children and node.children[move].children:
+        if depth_limit <= 0:
+            return pv
+        if move in node.children:
             child = node.children[move]
-            best = max(child.children.items(), key=lambda x: x[1].visit_count)[0]
-            pv.extend(self._build_pv(child, best))
+            # 修改：即使child.children为空，只要visit_count>0就尝试继续
+            # （可能正在评估中，或者树还没展开到那一层）
+            if child.children:  # 有子节点，继续递归
+                # 选择访问次数最多的子节点（构建主变例）
+                best = max(child.children.items(), key=lambda x: x[1].visit_count)[0]
+                pv.extend(self._build_pv(child, best, depth_limit - 1))
+            # 如果没有children，递归自然终止（到达叶子或待展开节点）
         return pv
+
+    def _debug_pv_depth(self, node: MCTSNode, move: Move, depth: int = 0) -> int:
+        """调试用：计算从当前move开始的PV路径深度"""
+        if move not in node.children:
+            return depth
+        child = node.children[move]
+        if not child.children:
+            return depth + 1  # 当前节点是叶子
+        # 找visit_count最多的子节点
+        best = max(child.children.items(), key=lambda x: x[1].visit_count)[0]
+        return self._debug_pv_depth(child, best, depth + 1)
 
     def on_go(self, tokens: List[str]):
         if self.current_state is None:
@@ -695,6 +742,10 @@ class UCIEngine:
             move_scores.sort(key=lambda x: x[1], reverse=True)
             for rank, (move, score) in enumerate(move_scores[:self.multipv], 1):
                 pv = self._build_pv(self.mcts.root, move)
+                # 调试：输出PV长度（如果太短）
+                if len(pv) < 5:
+                    debug_depth = self._debug_pv_depth(self.mcts.root, move)
+                    print(f"[DEBUG] PV only {len(pv)} moves (expected depth={debug_depth})", file=sys.stderr)
                 self._send_info(depth, seldepth, nodes, nps, pv,
                               multipv_idx=rank, eval_score=score)
 
@@ -740,6 +791,27 @@ class UCIEngine:
                     num_simulations=effective_sims,
                 )
                 self._search_result = result
+
+            # 搜索完成后，输出最终PV（完整路径）
+            if not self._stop_flag and self.mcts.root and self.mcts.root.children:
+                move_scores = []
+                for m in self.mcts.root.children:
+                    child = self.mcts.root.children[m]
+                    eval_score = -child.value if child else 0.0
+                    move_scores.append((m, eval_score))
+                move_scores.sort(key=lambda x: x[1], reverse=True)
+
+                # 计算最终统计
+                depth_reached = max((child.visit_count for child in self.mcts.root.children), default=0)
+                nodes = sum(c.visit_count for c in self.mcts.root.children.values()) + 1
+                # 使用最后已知的nps，或者估算一个
+                elapsed_ms = (time.time() - start_time) * 1000 if 'start_time' in dir() else 0
+                nps = nodes / max(elapsed_ms / 1000, 0.001)
+
+                for rank, (move, score) in enumerate(move_scores[:self.multipv], 1):
+                    pv = self._build_pv(self.mcts.root, move, depth_limit=max_depth or 30)
+                    self._send_info(depth_reached, depth_reached, nodes, nps, pv,
+                                  multipv_idx=rank, eval_score=score)
 
             self._search_done.set()
             if not self._stop_flag:

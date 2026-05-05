@@ -3,32 +3,39 @@ Test: UCI Engine WDL Output Calculation
 
 验证 src/uci_engine.py 中 _send_info() 的 WDL 计算逻辑。
 测试各种 eval_score 下的 win/draw/loss 概率计算。
+
+使用三分类 Softmax 方法：
+- win_logit = scale * eval_score
+- draw_logit = 0.0
+- loss_logit = -scale * eval_score
 """
 
 import pytest
 import math
 
 
-def calculate_wdl(eval_score: float, slope: float = 4.0) -> tuple:
+def calculate_wdl(eval_score: float, scale: float = 4.0) -> tuple:
     """
-    复刻 _send_info 中的 WDL 计算逻辑，用于单元测试。
+    复刻 _send_info 中的 WDL 计算逻辑（三分类 Softmax），用于单元测试。
 
     Returns:
         (win, draw, loss) - 各概率乘以1000后的整数值
     """
-    # win_prob = P(side to move wins)
-    win_prob = 1.0 / (1.0 + math.exp(-slope * eval_score))
-    # loss_prob = P(side to move loses)
-    loss_prob = 1.0 / (1.0 + math.exp(slope * eval_score))
-    # draw_prob: ensure non-negative
-    draw_prob = max(0.0, 1.0 - win_prob - loss_prob)
+    # Three-class softmax: [win, draw, loss]
+    win_logit = scale * eval_score
+    draw_logit = 0.0
+    loss_logit = -scale * eval_score
 
-    # Normalize to ensure sum = 1
-    total = win_prob + draw_prob + loss_prob
-    if total > 0:
-        win_prob /= total
-        loss_prob /= total
-        draw_prob /= total
+    # Softmax with numerical stability
+    max_logit = max(win_logit, draw_logit, loss_logit)
+    exp_w = math.exp(win_logit - max_logit)
+    exp_d = math.exp(draw_logit - max_logit)
+    exp_l = math.exp(loss_logit - max_logit)
+
+    total = exp_w + exp_d + exp_l
+    win_prob = exp_w / total
+    draw_prob = exp_d / total
+    loss_prob = exp_l / total
 
     win = int(win_prob * 1000 + 0.5)
     draw = int(draw_prob * 1000 + 0.5)
@@ -47,32 +54,39 @@ class TestUCIWDLOutput:
     """验证 UCI WDL 输出计算的正确性"""
 
     def test_wdl_extreme_positive(self):
-        """eval_score=+1.0（必胜）：win≈1000, draw≈0, loss≈0"""
+        """eval_score=+1.0（必胜）：win≈980, draw≈14, loss≈6"""
         win, draw, loss = calculate_wdl(1.0)
 
-        assert win > 980, f"Win should be ~1000 for +1.0, got {win}"
-        assert loss < 20, f"Loss should be ~0 for +1.0, got {loss}"
+        # Softmax: win_logit=4.0, draw_logit=0, loss_logit=-4.0
+        # exp(4)=54.6, exp(0)=1, exp(-4)=0.018
+        # win=54.6/(54.6+1+0.018) ≈ 0.982
+        assert win > 970, f"Win should be ~982 for +1.0, got {win}"
+        assert draw > 10, f"Draw should be ~18 for +1.0, got {draw}"
+        assert loss < 10, f"Loss should be ~0 for +1.0, got {loss}"
         assert win + draw + loss == 1000
 
     def test_wdl_extreme_negative(self):
-        """eval_score=-1.0（必败）：win≈0, draw≈0, loss≈1000"""
+        """eval_score=-1.0（必败）：loss≈980, draw≈14, win≈6"""
         win, draw, loss = calculate_wdl(-1.0)
 
-        assert loss > 980, f"Loss should be ~1000 for -1.0, got {loss}"
-        assert win < 20, f"Win should be ~0 for -1.0, got {win}"
+        # Softmax: win_logit=-4.0, draw_logit=0, loss_logit=4.0
+        # exp(-4)=0.018, exp(0)=1, exp(4)=54.6
+        # loss=54.6/(0.018+1+54.6) ≈ 0.982
+        assert loss > 970, f"Loss should be ~982 for -1.0, got {loss}"
+        assert draw > 10, f"Draw should be ~18 for -1.0, got {draw}"
+        assert win < 10, f"Win should be ~0 for -1.0, got {win}"
         assert win + draw + loss == 1000
 
     def test_wdl_neutral(self):
-        """eval_score=0.0（均势）：win=loss, draw取决于公式"""
+        """eval_score=0.0（均势）：win=333, draw=333, loss=333"""
         win, draw, loss = calculate_wdl(0.0)
 
-        # 对称情况下，win=loss
-        assert abs(win - loss) <= 1, f"Win and loss should be equal for 0.0, got win={win}, loss={loss}"
-        # 注意：当前公式 win_prob = sigmoid(0) = 0.5, loss_prob = sigmoid(0) = 0.5
-        # 所以 draw = 1 - 0.5 - 0.5 = 0
-        # 这是当前公式的局限性（没有显式和棋概率）
+        # Softmax: win_logit=0, draw_logit=0, loss_logit=0
+        # exp(0)=1 for all, so win=draw=loss=1/3
+        assert abs(win - 333) <= 1, f"Win should be ~333 for 0.0, got {win}"
+        assert abs(draw - 333) <= 1, f"Draw should be ~333 for 0.0, got {draw}"
+        assert abs(loss - 333) <= 1, f"Loss should be ~333 for 0.0, got {loss}"
         assert win + draw + loss == 1000
-        assert 450 <= win <= 550, f"Win should be ~500 for 0.0, got {win}"
 
     def test_wdl_sum_equals_1000(self):
         """验证所有情况下 win + draw + loss == 1000"""
@@ -214,23 +228,31 @@ class TestMultiPVSorting:
     def test_best_move_has_highest_win_prob(self):
         """
         验证最佳着法的 WDL 输出中 win 概率最高。
-        
-        注意：当前公式使用 sigmoid(4 * eval_score)，所以：
-        - eval=0.8 → win ≈ 961 (不是 800)
-        - eval=0.5 → win ≈ 881 (不是 500)
-        - eval=0.29 → win ≈ 761 (不是 290)
+
+        Softmax 公式：
+        - eval=0.8: win_logit=3.2 → win≈959
+        - eval=0.5: win_logit=2.0 → win≈867
+        - eval=0.29: win_logit=1.16 → win≈708
         """
         import math
 
-        # 计算正确的预期值
+        # 计算正确的预期值（Softmax）
         def expected_win(eval_score):
-            win_prob = 1.0 / (1.0 + math.exp(-4.0 * eval_score))
-            return int(win_prob * 1000 + 0.5)
+            scale = 4.0
+            win_logit = scale * eval_score
+            draw_logit = 0.0
+            loss_logit = -scale * eval_score
+            max_logit = max(win_logit, draw_logit, loss_logit)
+            exp_w = math.exp(win_logit - max_logit)
+            exp_d = math.exp(draw_logit - max_logit)
+            exp_l = math.exp(loss_logit - max_logit)
+            total = exp_w + exp_d + exp_l
+            return int((exp_w / total) * 1000 + 0.5)
 
         test_cases = [
-            ('e2e4', 0.8, expected_win(0.8)),    # ~961
-            ('d2d4', 0.5, expected_win(0.5)),    # ~881
-            ('a2a3', 0.29, expected_win(0.29)),  # ~761
+            ('e2e4', 0.8, expected_win(0.8)),    # ~959
+            ('d2d4', 0.5, expected_win(0.5)),    # ~867
+            ('a2a3', 0.29, expected_win(0.29)),  # ~708
         ]
 
         for move, eval_score, expected_win_val in test_cases:
