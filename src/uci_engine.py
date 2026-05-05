@@ -270,7 +270,7 @@ class MCTSNode:
 
 class UCIEngine:
     def __init__(self, model_path: str, num_simulations: int = 100000, device: str = None,
-                 num_workers: int = 8, sims_per_worker: int = 2000):
+                 num_workers: int = 20, sims_per_worker: int = 16000):
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.device = device
@@ -398,8 +398,8 @@ class UCIEngine:
         print("id name ChessMCTS-MP", file=sys.stdout)
         print("id author ChessMCTS", file=sys.stdout)
         print("option name MultiPV type spin default 1 min 1 max 256", file=sys.stdout)
-        print("option name Workers type spin default 8 min 1 max 64", file=sys.stdout)
-        print("option name SimsPerWorker type spin default 2000 min 100 max 100000", file=sys.stdout)
+        print("option name Workers type spin default 20 min 1 max 64", file=sys.stdout)
+        print("option name SimsPerWorker type spin default 16000 min 100 max 1000000", file=sys.stdout)
         print("uciok", file=sys.stdout)
         sys.stdout.flush()
 
@@ -428,7 +428,7 @@ class UCIEngine:
                     except ValueError: pass
                 elif name == 'SimsPerWorker':
                     try:
-                        self.sims_per_worker = max(100, min(100000, int(value)))
+                        self.sims_per_worker = max(100, min(1000000, int(value)))
                     except ValueError: pass
             i += 1
 
@@ -534,14 +534,27 @@ class UCIEngine:
         fen = self._current_fen
 
         # 估算每个 worker 的模拟次数
-        # 足够的 sims 才能达到目标深度
+        # 足够的 sims 才能达到目标深度（深度 N 约需 2^N 个节点）
         if max_depth is not None and max_depth <= 5:
-            sims_per_w = max(800, self.sims_per_worker // 3)
+            sims_per_w = max(800, self.sims_per_worker // 8)
             num_w = min(self.num_workers, 4)
         elif max_depth is not None and max_depth <= 10:
-            sims_per_w = max(1500, self.sims_per_worker // 2)
+            sims_per_w = max(2000, self.sims_per_worker // 4)
             num_w = min(self.num_workers, 8)
+        elif max_depth is not None and max_depth <= 15:
+            sims_per_w = max(4000, self.sims_per_worker // 2)
+            num_w = min(self.num_workers, 12)
+        elif max_depth is not None and max_depth <= 20:
+            sims_per_w = max(8000, self.sims_per_worker)
+            num_w = min(self.num_workers, 16)
+        elif max_depth is not None and max_depth <= 30:
+            sims_per_w = max(16000, self.sims_per_worker)
+            num_w = min(self.num_workers, 20)
+        elif max_depth is not None and max_depth <= 50:
+            sims_per_w = max(32000, self.sims_per_worker * 2)
+            num_w = min(self.num_workers, 20)
         else:
+            # infinite 或超大 depth：全力搜索
             sims_per_w = self.sims_per_worker
             num_w = self.num_workers
 
@@ -760,8 +773,8 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                         send(sock, "id name ChessMCTS-MP")
                         send(sock, "id author ChessMCTS")
                         send(sock, "option name MultiPV type spin default 1 min 1 max 256")
-                        send(sock, "option name Workers type spin default 8 min 1 max 64")
-                        send(sock, "option name SimsPerWorker type spin default 2000 min 100 max 100000")
+                        send(sock, "option name Workers type spin default 20 min 1 max 64")
+                        send(sock, "option name SimsPerWorker type spin default 16000 min 100 max 1000000")
                         send(sock, "uciok")
                     elif cmd == 'isready':
                         send(sock, "readyok")
@@ -802,9 +815,9 @@ def main():
     parser.add_argument('--model', type=str, default='models/model_latest.pt')
     parser.add_argument('--sims', type=int, default=100000)
     parser.add_argument('--device', type=str, default=None)
-    parser.add_argument('--workers', type=int, default=8,
+    parser.add_argument('--workers', type=int, default=20,
                         help='Number of parallel worker processes')
-    parser.add_argument('--sims-per-worker', type=int, default=2000,
+    parser.add_argument('--sims-per-worker', type=int, default=16000,
                         help='Simulations per worker')
     parser.add_argument('--server', action='store_true')
     parser.add_argument('--port', type=int, default=9876)

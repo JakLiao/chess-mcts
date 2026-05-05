@@ -21,7 +21,7 @@ DIRICHLET_ALPHA = 0.3  # 噪声强度（0.3 是 AlphaZero 的值）
 DIRICHLET_EPSILON = 0.25  # 噪声混合比例（0.25 是 AlphaZero 的值）
 
 # 默认模拟次数
-DEFAULT_NUM_SIMULATIONS = 100
+DEFAULT_NUM_SIMULATIONS = 128000  # 128k 次模拟，支持深度 30+ 搜索
 
 # 最大搜索深度
 DEFAULT_MAX_DEPTH = 30

@@ -150,8 +150,8 @@ def _worker_selfplay(args: Tuple[int, str, str, int, str]) -> Dict[str, Any]:
 # ============================================================================
 
 def run_selfplay_benchmark(
-    num_workers: int = 4,
-    sims_per_worker: int = 2000,
+    num_workers: int = 20,
+    sims_per_worker: int = 6400,  # 20×6400=128000 total
     verbose: bool = True
 ) -> Dict[str, Any]:
     """

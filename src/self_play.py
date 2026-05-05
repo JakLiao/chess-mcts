@@ -25,7 +25,7 @@ from src.move_encoding import move_to_index
 
 # MCTS 超参数
 PUCT_C1 = 1.25  # PUCT 探索常数
-DEFAULT_SIMULATIONS = 400  # 每次决策的模拟次数
+DEFAULT_SIMULATIONS = 128000  # 每次决策的模拟次数（支持深度 30+ 搜索）
 
 
 class BatchEvaluator:
