@@ -229,6 +229,35 @@ class SelfPlayMCTS:
 
         return best_move, move_probs
 
+    def get_equilibrium_value(self) -> float:
+        """
+        返回 MCTS 根节点的均衡值（equilibriium value）。
+        这是 Phase 3 反向传播后，root.value_sum / root.visit_count，
+        代表 MCTS 对当前局面从"即将走棋方"视角的评估。
+        
+        范围约在 [-1, +1]，反映 MCTS 对当前玩家优劣的判断。
+        """
+        if self.root is None:
+            return 0.0
+        if self.root.visit_count == 0:
+            return 0.0
+        return self.root.value_sum / self.root.visit_count
+
+    def get_net_evaluation(self) -> float:
+        """
+        直接用神经网络评估当前根局面的值（无需 MCTS）。
+        返回 "即将走棋方视角" 的 value 估计，范围 [-1, +1]。
+        用于 SelfPlayGame 的训练数据生成，提供非终局局面的学习信号。
+        """
+        if self.root is None:
+            return 0.0
+        from src.network_pytorch import board_to_tensor
+        import torch
+        state_tensor = board_to_tensor(self.root.state.board).unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            _, value = self.net(state_tensor)
+        return float(value.item())
+
     def _collect_simulation(self, node: MCTSNode) -> float:
         """
         Phase 1 模拟：只收集未评估节点，不反向传播
@@ -272,11 +301,14 @@ class SelfPlayMCTS:
             node.visit_count += 1
             terminal_value = self._get_terminal_value(node.state)
             node.value_sum += terminal_value
-            return terminal_value
+            # 返回时需要从"当前走棋方视角"翻转到"父节点视角"
+            # 因为父节点是"即将走棋的一方"，视角相反
+            # terminal_value 已经是从父节点视角的值（父节点刚走完，terminal是子的视角）
+            # 但下一层递归返回时会再次negate，所以这里要先negate一次
+            return -terminal_value
 
         if not node.is_expanded():
-            # 未展开节点：记录本次访问（后续由 Phase 2 评估扩展）
-            # 这确保了 PUCT 探索过的节点能积累 visit_count
+            # 未展开节点：记录本次访问，返回 0
             node.visit_count += 1
             node.value_sum += 0.0
             return 0.0
@@ -364,6 +396,8 @@ class SelfPlayGame:
         self.policies: List[np.ndarray] = []
         self.values: List[float] = []
         self.mirror_flags: List[bool] = []
+        # MCTS 均衡值：在搜索后立即记录，反映"即将走棋方"视角
+        self.mcts_equilibrium: List[float] = []
 
         self.state = GameState()
 
@@ -403,6 +437,13 @@ class SelfPlayGame:
             self.policies.append(policy)
             self.mirror_flags.append(False)
 
+            # 记录 MCTS 均衡值（"即将走棋方"视角），用于非终局位置的训练目标
+            # 用神经网络直接评估当前局面（"即将走棋方"视角），而非 MCTS equilibrium value
+            # 原因：MCTS backup 对未访问节点返回 0，对 draw 游戏无学习信号
+            # 神经网络评估提供连续信号，防止 value head 崩溃到常数
+            mcts_val = self.mcts.get_net_evaluation()
+            self.mcts_equilibrium.append(mcts_val)
+
             if self.data_augmentation:
                 mirror_state = mirror_board_state(self.state.board)
                 state_mirror_np = board_to_tensor(mirror_state).numpy()
@@ -420,37 +461,41 @@ class SelfPlayGame:
                 self.states.append(state_mirror_np)
                 self.policies.append(mirror_policy)
                 self.mirror_flags.append(True)
+                # 镜像样本取反 mcts_val：
+                # mcts_val = 网络对根状态(白先)的评估
+                # 镜像后 state 已翻转但网络仍评估原始根状态，
+                # 翻转视角（黑先=原白先）→ value 取反
+                self.mcts_equilibrium.append(-mcts_val)
 
             self.state = self.state.make_move(best_move)
 
-        game_result = self.state.get_result()
-
-        self.values = [0.0] * len(self.states)
-
-        # FIX: 正确分配 value 标签
-        # 网络学习"当前走棋方视角": value=+1 表示当前走棋方赢, value=-1 表示当前走棋方输
-        # game_result 是从"白棋子"角度的结果: +1=白棋子赢, -1=黑棋子赢
+        # ============================================================
+        # 分配 value 训练目标（转换为"白方视角"）
+        # ============================================================
+        # MCTS 均衡值是从"即将走棋方"视角:
+        #   value > 0 → 即将走棋方优势
+        #   value < 0 → 即将走棋方劣势
         #
-        # 原始样本: 根据该步的实际走棋方判断
-        #   偶数步(step%2==0) = 白方走棋 -> value = game_result (白方视角=当前走棋方视角)
-        #   奇数步(step%2==1) = 黑方走棋 -> value = -game_result (取反后=黑方/当前走棋方视角)
+        # 转换为"白方视角"（用于训练目标）:
+        #   白方视角 value > 0 → 白方优势
+        #   白方视角 value < 0 → 白方劣势
         #
-        # 镜像样本: mirror_board_state 翻转棋盘和走棋方,
-        #   原黑方变成新白方且轮到新白方走棋, 原白方变成新黑方
-        #   镜像后当前走棋方是新白方(原黑方), 所以从当前走棋方视角:
-        #   原白赢(game_result=+1) => 原黑输 => 新白方输 => value = -game_result
-        step_idx = 0
+        #   白方走棋（白视角 = 即将走棋方视角）→ 不翻转
+        #   黑方走棋（白视角 = 即将走棋方视角取反）→ 翻转
+        #
+        # 原始样本: 偶数 i → 白方走棋；奇数 i → 黑方走棋
+        # 镜像样本: 偶数 i → 黑方走棋；奇数 i → 白方走棋（互换）
+        #
+        # 转换规则（统一公式）:
+        #   原始偶数/镜像奇数(白方走棋): value = mcts_val
+        #   原始奇数/镜像偶数(黑方走棋): value = -mcts_val
+        self.values = []
         for i in range(len(self.states)):
-            if self.mirror_flags[i]:
-                # 镜像样本：见上方注释说明，value = -game_result
-                self.values[i] = -game_result
-            else:
-                # 原始样本：根据当前走棋方（step_idx奇偶）决定
-                if step_idx % 2 == 0:
-                    self.values[i] = game_result      # 白方走棋
-                else:
-                    self.values[i] = -game_result     # 黑方走棋
-                step_idx += 1
+            mcts_val = self.mcts_equilibrium[i]
+            is_white_to_move = (i % 2 == 0) if not self.mirror_flags[i] else (i % 2 != 0)
+            # 即将走棋方 = 白方 → value 不变；即将走棋方 = 黑方 → 取反
+            value = mcts_val if is_white_to_move else -mcts_val
+            self.values.append(value)
 
         for i in range(len(self.states)):
             game_data.append({
@@ -708,6 +753,8 @@ def generate_parallel_games(
             stats['total_steps'] += len(game_data)
 
             # 从 game_data 最后一个样本推断该局结果
+            # is_game_over() 返回的 value: 白胜=+1, 黑胜=-1, 和棋=0
+            # 这个值是"当前 to_move 方"视角，与具体谁刚走完无关
             if game_data:
                 last_value = game_data[-1]['value']
                 if last_value > 0:
