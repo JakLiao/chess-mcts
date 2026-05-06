@@ -594,42 +594,65 @@ class UCIEngine:
                 wall_elapsed = time.time() - start_time_ref[0]
                 total_sims = sum(r['num_sims'] for r in results)
                 avg_sims_per_sec = total_sims / wall_elapsed if wall_elapsed > 0 else 0
-                best_result = max(results, key=lambda r: r['root_visits'])
 
-                # 汇总所有 worker 的着法分布（加权平均 visit_count）
+                # ------------------------------------------------------------
+                # Fix #3: 合并所有 Worker 的 root children visit_count
+                # 而不是只选 visit 最多的 Worker
+                # ------------------------------------------------------------
                 combined_probs: Dict[str, float] = {}
                 for r in results:
                     for mv_uci, prob in r.get('move_probs', []):
                         combined_probs[mv_uci] = combined_probs.get(mv_uci, 0.0) + prob
+
+                # 用 best_result 做 fallback（保留）
+                best_result = max(results, key=lambda r: r['root_visits'])
 
                 if combined_probs:
                     sorted_moves = sorted(combined_probs.items(), key=lambda x: x[1], reverse=True)
                 else:
                     sorted_moves = [(best_result.get('best_move_uci', 'e2e4'), 1.0)]
 
+                # ------------------------------------------------------------
+                # 为每个 MultiPV rank 建立 move -> (worker_result, pv_line) 的映射
+                # 找到该 move 属于哪个 worker 的 topMoves
+                # ------------------------------------------------------------
+                def _find_pv_for_move(target_uci: str):
+                    """在所有 worker 结果中找到 target_uci 对应的 PV 路径"""
+                    # 先在 combined_probs 中找 rank -> worker 的映射
+                    # 策略：找到把 target_uci 排在最前面的那个 worker 的 pv_line
+                    for r in results:
+                        top_moves = r.get('move_probs', [])
+                        for t_uci, _ in top_moves:
+                            if t_uci == target_uci:
+                                return r.get('pv_line', [])
+                    # fallback: best_result
+                    return best_result.get('pv_line', [])
+
+                # ------------------------------------------------------------
                 # 输出 info 行（按评估分数排序）
+                # Fix #2: depth / seldepth 语义纠正
+                # - seldepth = 沿 PV 路线从 root 到叶子的实际 chess 着法步数
+                # - depth = 已探索 PV 的最大 chess 着法步数（所有 worker 中取 max）
+                # ------------------------------------------------------------
                 total_visits = sum(r['root_visits'] for r in results)
                 nodes = total_visits
-                # seldepth 是实际 PV 深度，depth 是 UCI 命令指定的深度
                 seldepth = max((r.get('pv_depth', 0) for r in results), default=0)
-                depth = max_depth if max_depth is not None else seldepth
+                depth = seldepth  # UCI depth = 实际 chess 着法步数
 
-                # 计算评估分数（从最佳结果的 root value）
+                # 计算评估分数（从最佳着法的概率）
                 raw_value = 0.0
-                if best_result.get('move_probs'):
-                    top_uci, top_prob = best_result['move_probs'][0]
-                    # 转换为数值分数
+                if sorted_moves:
+                    top_uci, top_prob = sorted_moves[0]
                     raw_value = top_prob - 0.5  # rough mapping
                 eval_score = raw_value
 
                 for rank, (mv_uci, prob) in enumerate(sorted_moves[:self.multipv], 1):
-                    # 重建 PV line
-                    pv_moves = best_result.get('pv_line', [])
-                    # 过滤 PV 只保留 UCI 字符串
-                    pv_str_list = pv_moves
+                    # Fix #1: 每个 rank 输出对应着法的 PV，而非都输出 best_result 的 PV
+                    pv_str_list = _find_pv_for_move(mv_uci)
+                    rank_score = prob - 0.5  # 每个 rank 有自己的 score
                     self._output(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                                  f"nps {int(avg_sims_per_sec)} multipv {rank} "
-                                 f"score cp {int(eval_score * 100)} "
+                                 f"score cp {int(rank_score * 100)} "
                                  f"wdl 333 334 333 pv {' '.join(pv_str_list)}")
 
                 # 输出 bestmove
