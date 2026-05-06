@@ -308,10 +308,14 @@ class SelfPlayMCTS:
             return -terminal_value
 
         if not node.is_expanded():
-            # 未展开节点：记录本次访问，返回 0
+            # 未展开节点：使用 Phase 2 批量评估缓存的网络值
+            # _cached_value 在 BatchEvaluator._evaluate_batch 中被设置为 -v(子节点视角)
+            # 对从未被评估的节点，_cached_value 默认为 0.0（正确，返回 0）
             node.visit_count += 1
-            node.value_sum += 0.0
-            return 0.0
+            cached = node._cached_value
+            node.value_sum += cached
+            # 返回时翻转视角（即将走棋方 → 父节点视角）
+            return -cached
 
         move = self._puct_select(node)
         child = node.children[move]
