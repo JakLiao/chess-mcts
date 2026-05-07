@@ -110,7 +110,10 @@ class Trainer:
         # Label smoothing: 1.0 → 0.95, -1.0 → -0.95, 0.0 → 0.05
         # FIX: pretrain 阶段关闭 value head 训练，避免最终赛果噪声干扰
         if train_value:
-            smoothed_target = target_values * 0.9 + 0.05 * torch.sign(target_values).clamp(min=0)
+            # 修复 label smoothing 不对称 bug：
+            # 旧代码 .clamp(min=0) 导致负值时 sign(-1)=-1 → clamp(-1,0)=0 → 只对正样本生效
+            # 新代码直接用 sign()，正样本→+0.05，负样本→-0.05，对称分布
+            smoothed_target = target_values * 0.9 + 0.05 * torch.sign(target_values)
             value_loss = torch.mean((pred_values - smoothed_target) ** 2)
         else:
             value_loss = torch.tensor(0.0, device=pred_values.device)

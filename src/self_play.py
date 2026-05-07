@@ -465,10 +465,16 @@ class SelfPlayGame:
             self.mirror_flags.append(False)
 
             # 记录 MCTS 均衡值（"即将走棋方"视角），用于非终局位置的训练目标
-            # 用神经网络直接评估当前局面（"即将走棋方"视角），而非 MCTS equilibrium value
-            # 原因：MCTS backup 对未访问节点返回 0，对 draw 游戏无学习信号
-            # 神经网络评估提供连续信号，防止 value head 崩溃到常数
-            mcts_val = self.mcts.get_net_evaluation()
+            # 关键修复（v2）：使用 MCTS equilibrium value，而非神经网络直接评估
+            # 
+            # 原因：迭代1时网络未经训练，value head 输出≈0.5（随机初始化）
+            # 若用神经网络直接评估，所有训练样本的 value 标签都集中在±0.5 附近
+            # MSE(0.5, 0.5) ≈ 0.027——这"看似小"的 loss 是"预测常数"的假象，
+            # 不是真正的学习，导致 value head 无法收敛
+            #
+            # MCTS equilibrium value 会将终局 outcome（+1/-1）反向传播到所有祖先节点，
+            # 即使是中局局面也往往有远大于±0.5 的信号（接近终局的节点尤为明显）
+            mcts_val = self.mcts.get_equilibrium_value()
             self.mcts_equilibrium.append(mcts_val)
 
             if self.data_augmentation:
