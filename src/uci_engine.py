@@ -571,6 +571,7 @@ def run_tcp_server(port: int, model_path: str, num_simulations: int,
     try:
         while True:
             conn, addr = sock.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             print(f"[server] Connection from {addr}", file=sys.stderr)
             handle_connection(conn, engine)
     except KeyboardInterrupt:
