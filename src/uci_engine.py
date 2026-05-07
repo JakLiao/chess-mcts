@@ -291,7 +291,19 @@ class UCIEngine:
 
         # 多进程配置
         self.num_workers = num_workers
-        self.sims_per_worker = sims_per_worker
+        # 根据 num_simulations 计算合理的 sims_per_worker
+        if sims_per_worker is None:
+            self.sims_per_worker = max(100, num_simulations // max(1, num_workers))
+        else:
+            self.sims_per_worker = sims_per_worker
+        
+        # 确保总模拟次数不低于 num_simulations
+        if self.sims_per_worker * self.num_workers < num_simulations:
+            self.sims_per_worker = max(self.sims_per_worker, 
+                                      (num_simulations + self.num_workers - 1) // self.num_workers)
+        
+        # 记录目标模拟次数
+        self.target_simulations = num_simulations
         self._weight_path = model_path  # workers 从此路径加载
         self._pool: Optional[mp.pool.Pool] = None
         self._pool_context = None

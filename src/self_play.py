@@ -21,6 +21,7 @@ from src.chess_types import BoardState, STARTING_FEN, Move
 from src.game_state import GameState, mirror_board_state, mirror_move
 from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
 from src.move_encoding import move_to_index
+from src.transposition_table import TranspositionTable, TT_EXACT
 
 
 # MCTS 超参数
@@ -153,12 +154,13 @@ class SelfPlayMCTS:
     - 优势: GPU batch 从 1-2 节点提升到 30-60 节点
     """
 
-    def __init__(self, net: ChessNet, device: torch.device, simulations: int = DEFAULT_SIMULATIONS):
+    def __init__(self, net: ChessNet, device: torch.device, simulations: int = DEFAULT_SIMULATIONS, use_tt: bool = True):
         self.net = net
         self.device = device
         self.simulations = simulations
         self.root: Optional[MCTSNode] = None
         self.evaluator: Optional[BatchEvaluator] = None
+        self.tt = TranspositionTable(size_mb=256) if use_tt else None
 
     def search(self, state: GameState, temperature: float = 0.0) -> Tuple[Move, List[Tuple[Move, float]]]:
         """执行 MCTS 搜索（动态阈值批量评估版）"""
@@ -272,6 +274,14 @@ class SelfPlayMCTS:
             return self._get_terminal_value(node.state)
 
         if not node.is_expanded():
+            # 先检查置换表
+            if self.tt is not None:
+                tt_entry = self.tt.probe(node.state.zobrist_key)
+                if tt_entry is not None:
+                    # 使用缓存的评估值
+                    node._cached_value = tt_entry.value
+                    return 0.0
+            
             legal_moves = node.state.get_legal_moves()
             if len(legal_moves) == 0:
                 return self._get_terminal_value(node.state)
@@ -326,6 +336,21 @@ class SelfPlayMCTS:
         node.visit_count += 1
         node.value_sum += value
 
+        # 存储到置换表
+        if self.tt is not None and node.is_expanded() and node.visit_count > 0:
+            best_move = None
+            if node.children:
+                best_child = max(node.children.items(), key=lambda x: x[1].visit_count)[0]
+                best_move = (best_child[0], best_child[1]) if isinstance(best_child, tuple) else None
+            
+            self.tt.store(
+                zobrist_key=node.state.zobrist_key,
+                depth=0,
+                value=node.value,
+                flag=TT_EXACT,
+                best_move=best_move
+            )
+
         return -value if node.parent is not None else value
 
     def _puct_select(self, node: MCTSNode) -> Move:
@@ -333,7 +358,7 @@ class SelfPlayMCTS:
         import math
 
         best_score = float('-inf')
-        best_move = None
+        best_moves = []
 
         parent_visits = node.visit_count + 1
         log_parent = math.log(parent_visits)
@@ -342,17 +367,15 @@ class SelfPlayMCTS:
             prior = max(child.prior, 1e-8)
             q = child.value
             u = PUCT_C1 * prior * math.sqrt(log_parent) / (1 + child.visit_count)
-            # 打破平局：当 Q≈0 且 U≈0 时，所有 score 相同，加入随机扰动
-            # 避免 Python max() 永远取迭代器第一个导致的确定性着法选择
-            # 网络未训练时所有 prior 接近相等且很小，U 项也极小，
-            # 所以扰动需要足够大才能在 400 次模拟后产生明显差异
-            score = q + u + random.uniform(0, 1.0)
+            score = q + u
 
             if score > best_score:
                 best_score = score
-                best_move = move
+                best_moves = [move]
+            elif score == best_score:
+                best_moves.append(move)
 
-        return best_move
+        return random.choice(best_moves)
 
     def _get_terminal_value(self, state: GameState) -> float:
         _, result, value = state.is_game_over()
