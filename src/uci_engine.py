@@ -539,7 +539,6 @@ class UCIEngine:
             'nps': 0,
             'avg_eval': 0.0,
             'elapsed': 0.0,
-            'depth': depth_limit or 1,
         }
         stop_periodic = threading.Event()
 
@@ -552,11 +551,11 @@ class UCIEngine:
                     nps = latest_info['nps']
                     avg_eval = latest_info['avg_eval']
                     elapsed = latest_info['elapsed']
-                    depth = latest_info['depth']
                 if not sorted_moves:
                     continue
+                pseudo_depth = min(1 + total_visits // 500, 30)
                 for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
-                    self._output(f"info depth {depth} seldepth {depth} "
+                    self._output(f"info depth {pseudo_depth} seldepth {pseudo_depth} "
                           f"multipv {rank} nodes {total_visits} nps {int(nps)} "
                           f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
                           f"pv {mv_uci}")
@@ -592,8 +591,9 @@ class UCIEngine:
                     latest_info['elapsed'] = elapsed
 
                 # 立即发送当前最佳 PV（与定期更新互补）
+                pseudo_depth = min(1 + total_visits // 500, 30)
                 for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
-                    self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
+                    self._output(f"info depth {pseudo_depth} seldepth {pseudo_depth} "
                           f"multipv {rank} nodes {total_visits} nps {int(nps)} "
                           f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
                           f"pv {mv_uci}")
