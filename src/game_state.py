@@ -24,17 +24,18 @@ class GameState:
     def __init__(self, fen: str = STARTING_FEN):
         self.board = BoardState()
         self.board.set_from_fen(fen)
-        
+        self._fen = fen  # 缓存 FEN
+
         # 历史局面 (存储 zobrist hash)
         self.position_history: List[int] = []
         self.position_counts: Dict[int, int] = {}
-        
+
         # 着法历史
         self.move_history: List[Move] = []
-        
+
         # 半移动计数 (距上次吃子或兵移动)
         self.halfmove_clock = self.board.half_move_clock
-        
+
         # 全移动编号
         self.fullmove_number = self.board.full_move_number
         
@@ -75,6 +76,8 @@ class GameState:
         new_state.position_history = self.position_history.copy()
         new_state.position_counts = self.position_counts.copy()
         new_state.position_counts[new_state._current_hash] = new_state.position_counts.get(new_state._current_hash, 0) + 1
+        # _fen 不继承（make_move 后棋盘变了），用 python-chess 重建
+        new_state._fen = new_state._compute_fen_from_board()
         
         return new_state
         
@@ -137,6 +140,48 @@ class GameState:
         return self.board.side_to_move
 
     # 供 BatchCollectorNB._state_key 使用：返回内层 BoardState 的 2D 数组
+    def fen(self) -> str:
+        """返回当前局面的 FEN 字符串。"""
+        return getattr(self, '_fen', '') or ''
+
+    def _compute_fen_from_board(self) -> str:
+        """从 BoardState 重建 FEN。"""
+        # Piece 枚举值: 0=EMPTY, 1=W_PAWN, 2=W_KNIGHT, 3=W_BISHOP,
+        # 4=W_ROOK, 5=W_QUEEN, 6=W_KING, 7-12=黑方对应棋子
+        piece_to_char = {
+            1: 'P', 2: 'N', 3: 'B', 4: 'R', 5: 'Q', 6: 'K',
+            7: 'p', 8: 'n', 9: 'b', 10: 'r', 11: 'q', 12: 'k',
+        }
+        ranks = []
+        for r in range(8):
+            rank_str = ''
+            c = 0
+            while c < 8:
+                piece_val = int(self.board.board[r][c])
+                if piece_val == 0:
+                    empty = 1
+                    c2 = c + 1
+                    while c2 < 8 and int(self.board.board[r][c2]) == 0:
+                        empty += 1
+                        c2 += 1
+                    rank_str += str(empty)
+                    c = c2
+                else:
+                    ch = piece_to_char.get(piece_val, '?')
+                    rank_str += ch
+                    c += 1
+            ranks.append(rank_str)
+
+        fen = '/'.join(ranks)
+        fen += ' w ' if self.board.side_to_move else ' b '
+        cr = self.board.castling_rights
+        cr_str = ('K' if cr[0] else '') + ('Q' if cr[1] else '') + ('k' if cr[2] else '') + ('q' if cr[3] else '')
+        fen += cr_str if cr_str else '-'
+        fen += ' '
+        fen += str(self.board.en_passant_square) if self.board.en_passant_square is not None else '-'
+        fen += f' {self.board.half_move_clock} {self.board.full_move_number}'
+        return fen
+
     @property
     def board_array(self):
         return self.board.board
