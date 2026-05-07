@@ -32,6 +32,48 @@ from src.chess_types import Move, STARTING_FEN
 from src.move_encoding import index_to_move, move_to_index
 
 # ---------------------------------------------------------------------------
+# Background Sender（跨线程异步写 socket）
+# ---------------------------------------------------------------------------
+
+class BackgroundSender:
+    """用独立线程持续从 queue 取消息并通过 socket 发出，解决线程阻塞导致的缓冲问题。"""
+    def __init__(self, sock, engine):
+        self._sock = sock
+        self._engine = engine
+        self._queue: List[str] = []
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def send(self, line: str):
+        with self._lock:
+            self._queue.append(line + '\n')
+            self._cv.notify()
+
+    def _run(self):
+        while True:
+            with self._lock:
+                while not self._stop and not self._queue:
+                    self._cv.wait()
+                if self._stop and not self._queue:
+                    break
+                lines = self._queue[:]
+                self._queue = []
+            for line in lines:
+                try:
+                    self._sock.sendall(line.encode('utf-8'))
+                except Exception:
+                    return
+
+    def stop(self):
+        with self._lock:
+            self._stop = True
+            self._cv.notify()
+        self._thread.join(timeout=2.0)
+
+# ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
 PUCT_C1 = 1.5
@@ -336,6 +378,7 @@ class UCIEngine:
         self._fen: str = STARTING_FEN
         self.multipv: int = 1
         self._sock = None
+        self._sender: Optional[BackgroundSender] = None
 
         # 进程池
         self._ctx = mp.get_context('spawn')
@@ -346,7 +389,9 @@ class UCIEngine:
               file=sys.stderr)
 
     def _output(self, line: str):
-        if self._sock:
+        if self._sender:
+            self._sender.send(line)
+        elif self._sock:
             try:
                 self._sock.sendall((line + '\n').encode('utf-8'))
             except Exception:
@@ -358,7 +403,8 @@ class UCIEngine:
     def set_socket(self, sock):
         self._sock = sock
 
-    def on_uci(self):
+    def on_uci(self, sender=None):
+        self._sender = sender
         self._output("id name ChessMCTS-MP")
         self._output("id author ChessMCTS")
         self._output("option name MultiPV type spin default 1 min 1 max 256")
@@ -366,7 +412,7 @@ class UCIEngine:
         self._output("option name Simulations type spin default 320000 min 1000 max 10000000")
         self._output("uciok")
 
-    def on_isready(self):
+    def on_isready(self, sender=None):
         self._output("readyok")
 
     def on_setoption(self, tokens: List[str]):
@@ -568,6 +614,19 @@ class UCIEngine:
               file=sys.stderr)
         self._output(f"bestmove {best_move_str or '0000'}")
 
+        # Keepalive: 持续发送 info 5 秒，防止 Nibbler 收到 bestmove 后清空面板
+        if self._sender:
+            keepalive_start = time.time()
+            while time.time() - keepalive_start < 5.0:
+                time.sleep(0.5)
+                elapsed_now = time.time() - start_time
+                nps_now = total_visits / elapsed_now if elapsed_now > 0 else 0
+                for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
+                    self._output(f"info string keepalive multipv {rank} "
+                          f"nodes {total_visits} nps {int(nps_now)} "
+                          f"score cp {int(avg_eval * 100)} time {int(elapsed_now * 1000)} "
+                          f"pv {mv_uci}")
+
         # === Nibbler 兼容性：bestmove 后持续发送 keep-alive ===
         # Nibbler 在收到 bestmove 后会立即断开或停止解析，导致分析面板消失
         # 持续发送 info string 让 Nibbler bridge 保持活跃，分析面板不会立即消失
@@ -584,7 +643,7 @@ class UCIEngine:
 # ---------------------------------------------------------------------------
 
 def handle_connection(sock, engine):
-    engine.set_socket(sock)
+    sender = BackgroundSender(sock, engine)
     buf = b''
     try:
         while True:
@@ -602,9 +661,9 @@ def handle_connection(sock, engine):
                     continue
                 cmd = tokens[0]
                 if cmd == 'uci':
-                    engine.on_uci()
+                    engine.on_uci(sender)
                 elif cmd == 'isready':
-                    engine.on_isready()
+                    engine.on_isready(sender)
                 elif cmd == 'setoption':
                     engine.on_setoption(tokens[1:])
                 elif cmd == 'position':
@@ -620,6 +679,11 @@ def handle_connection(sock, engine):
     except Exception as e:
         print(f"[engine] Connection error: {e}", file=sys.stderr)
     finally:
+        sender.stop()
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
         sock.close()
 
 
