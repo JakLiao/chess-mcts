@@ -384,8 +384,17 @@ def run_training_loop(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\n[训练循环] 设备: {device}")
 
-    # 创建网络
-    net = ChessNet().to(device)
+    # 先查 checkpoint 的 channels，避免结构不匹配
+    from src.network_pytorch import HIDDEN_CHANNELS
+    dummy_net = ChessNet().to(device)
+    model_path = get_latest_model_path(model_dir) if start_iteration <= 0 else get_model_path(start_iteration, model_dir)
+    if os.path.exists(model_path):
+        ckpt = torch.load(model_path, map_location=device)
+        channels = ckpt.get('channels', HIDDEN_CHANNELS)
+        del dummy_net
+    else:
+        channels = HIDDEN_CHANNELS
+    net = ChessNet(channels=channels).to(device)
     net.eval()
 
     all_stats = []

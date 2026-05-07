@@ -20,7 +20,7 @@ INPUT_CHANNELS = 19   # 18 Stanley planes + 1 side-to-move plane
 
 # 残差块数 (AlphaZero 使用 19 个，这里用 8 个作为平衡)
 NUM_RESIDUAL_BLOCKS = 8
-HIDDEN_CHANNELS = 192
+HIDDEN_CHANNELS = 168
 
 
 class ConvBlock(nn.Module):

@@ -648,11 +648,12 @@ def run_self_play_game(args_tuple: Tuple) -> WorkerGameResult:
 
     # 每个 worker 创建自己的 net 实例并从文件加载权重
     device = torch.device(device_str)
-    net = ChessNet()
-    net = net.to(device)
 
-    # 加载最新权重
+    # 先加载 checkpoint 读取元数据，再用对应结构加载权重
     checkpoint = torch.load(weight_path, map_location=device)
+    channels = checkpoint.get('channels', 192)  # 兼容旧 checkpoint（默认 192）
+    net = ChessNet(channels=channels)
+    net = net.to(device)
     net.load_state_dict(checkpoint['net_state_dict'])
     net.eval()
 
@@ -725,11 +726,13 @@ def generate_parallel_games(
         weight_path = os.path.join(temp_dir, "chess_net_weights.pt")
         # 主动移到 CPU 避免 CUDA 状态在 worker 加载时出问题
         state_cpu = {k: v.cpu() for k, v in net.state_dict().items()}
+        channels = state_cpu['input_conv.conv.weight'].shape[0]  # 从权重反推
         torch.save({
             'net_state_dict': state_cpu,
             'optimizer_state_dict': {},  # 不需要
             'scheduler_state_dict': {},
-            'best_loss': float('inf')
+            'best_loss': float('inf'),
+            'channels': channels,
         }, weight_path)
         # 确保文件完全写入磁盘后再启动 worker
         os.sync()

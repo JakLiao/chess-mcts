@@ -253,11 +253,14 @@ class Trainer:
 
     def save_model(self, path: str):
         """保存模型"""
+        # 从 state_dict 反推 channels（input_conv 输出通道数）
+        channels = self.net.state_dict()['input_conv.conv.weight'].shape[0]
         torch.save({
             'net_state_dict': self.net.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'scheduler_state_dict': self.scheduler.state_dict(),
-            'best_loss': self.best_loss
+            'best_loss': self.best_loss,
+            'channels': channels,
         }, path)
         
     def load_model(self, path: str):
