@@ -176,7 +176,7 @@ def mcts_worker(args) -> Dict:
       - GPU 批量评估，不阻塞 MCTS 循环
       - 返回 {visits: {move_str: count}, root_visits: int, eval: float}
     """
-    worker_id, fen, num_sims, model_path, device = args
+    worker_id, fen, num_sims, model_path, device, move_to_uci = args
 
     # 加载模型
     net = ChessNet().to(device)
@@ -297,11 +297,20 @@ def mcts_worker(args) -> Dict:
             batch_node.is_expanded = True
             _backup(batch_node, float(eval_values[i]))
 
-    # 汇总结果（只传字符串，不传 UCTNode）
-    visit_counts = {str(m): c.visit_count for m, c in root.children.items()}
+    # 汇总结果（用 UCI 字符串作为 key，方便主进程直接查找）
+    visit_counts = {}
+    for m, child in root.children.items():
+        uci = move_to_uci.get(str(m), str(m))  # 优先用 UCI 格式
+        visit_counts[uci] = child.visit_count
+
+    sorted_children = sorted(root.children.items(), key=lambda x: -x[1].visit_count)
+    best_move = sorted_children[0][0] if sorted_children else None
+    best_move_uci = move_to_uci.get(str(best_move), str(best_move)) if best_move else '0000'
+
     return {
         'worker_id': worker_id,
         'visits': visit_counts,
+        'best_move_uci': best_move_uci,
         'root_visits': root.visit_count,
         'eval': root.value,
     }
@@ -457,17 +466,17 @@ class UCIEngine:
         fen = self._fen
         num_sims = self.num_sims_per_worker
 
-        # 构建任务参数
-        tasks = [
-            (wid, fen, num_sims, self.model_path, self.device)
-            for wid in range(self.num_workers)
-        ]
-
-        # Build move-to-UCI map for current position
+        # Build move-to-UCI map for current position (must be before tasks!)
         move_to_uci = {}
         if self.current_state is not None:
             for lm in self.current_state.generate_legal_moves():
                 move_to_uci[str(lm)] = _format_uci_move(lm)
+
+        # 构建任务参数（传递 move_to_uci 用于 UCI 格式化）
+        tasks = [
+            (wid, fen, num_sims, self.model_path, self.device, move_to_uci)
+            for wid in range(self.num_workers)
+        ]
 
         # 流式汇总（imap_unordered：每个 worker 完成后立即处理）
         all_visits: Dict[str, int] = defaultdict(int)
@@ -484,8 +493,8 @@ class UCIEngine:
                 print(f"[engine] Worker error: {result['error']}", file=sys.stderr)
                 continue
             valid += 1
-            for mv, count in result.get('visits', {}).items():
-                all_visits[mv] += count
+            for mv_uci, count in result.get('visits', {}).items():
+                all_visits[mv_uci] += count
                 total_visits += count
             eval_sum += result.get('eval', 0.0)
 
@@ -493,14 +502,13 @@ class UCIEngine:
             nps = total_visits / elapsed if elapsed > 0 else 0
             avg_eval = eval_sum / valid if valid else 0.0
 
-            # 流式发送每条 PV（按 visit 排序）
+            # 流式发送每条 PV（按 visit 排序，UCI 字符串直接可用）
             sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
-            for rank, (mv_str, visits) in enumerate(sorted_moves[:self.multipv], 1):
-                pv_uci = move_to_uci.get(mv_str, mv_str)
+            for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
                 self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
                       f"multipv {rank} nodes {total_visits} nps {int(nps)} "
                       f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
-                      f"pv {pv_uci}")
+                      f"pv {mv_uci}")
 
         # 最终汇总
         elapsed = time.time() - start_time
@@ -509,17 +517,11 @@ class UCIEngine:
         avg_eval = eval_sum / valid if valid else 0.0
 
         best_move_str = sorted_moves[0][0] if sorted_moves else None
-        best_move_obj = None
-        if best_move_str:
-            for lm in self.current_state.generate_legal_moves():
-                if str(lm) == best_move_str:
-                    best_move_obj = lm
-                    break
 
         print(f"[engine] Searched {total_visits} visits in {elapsed:.1f}s "
               f"({nps:.0f} nps), bestmove={best_move_str}",
               file=sys.stderr)
-        self._output(f"bestmove {_format_uci_move(best_move_obj) if best_move_obj else (best_move_str or '0000')}")
+        self._output(f"bestmove {best_move_str or '0000'}")
 
 
 # ---------------------------------------------------------------------------
