@@ -74,7 +74,7 @@ def run_with_numpy(state: BoardState, fen: str, num_sims: int):
 def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int, num_threads: int = 12):
     """使用 PyTorch 网络 + 多线程并行 MCTS 搜索
 
-    每线程独立 MCTS 实例，共用同一个 BatchCollectorNB 凑 batch 送 GPU。
+    每线程独立 MCTS 实例，共用同一个置换表。
     主线程控制总时长（默认 60 秒），超时后统一停止并汇总结果。
     """
     print("\n[使用 PyTorch 网络]")
@@ -96,14 +96,11 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     print("Model loaded.")
 
     # 创建共享的置换表和批量收集器
-    from src.uci_engine import BatchCollectorNB, MCTS as MCTS_PT
+    from src.mcts import MCTS as MCTS_PT
     from src.transposition_table import TranspositionTable
     
     # 共享置换表（256MB, 约 4M entries）
     tt = TranspositionTable(size_mb=256)
-    # 共享批量收集器（非阻塞 GPU 评估）
-    collector = BatchCollectorNB(net, device, max_batch=256)
-    collector.start()
 
     # 每线程的 MCTS 实例
     thread_mcts = []
@@ -123,10 +120,10 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
         mcts_instance.stop()
 
     # 启动 N 个搜索线程，每线程独立 MCTS，共享 collector + TT
-    print(f"启动 {num_threads} 个并行搜索线程 (共享 BatchCollectorNB + TT, 每树 {num_sims} 次模拟)...")
+    print(f"启动 {num_threads} 个并行搜索线程 (共享 TT, 每树 {num_sims} 次模拟)...")
     for i in range(num_threads):
         mcts = MCTS_PT(net, num_simulations=num_sims, device=device,
-                        batch_collector=collector, tt=tt)
+                         tt=tt)
         thread_mcts.append(mcts)
         t = threading.Thread(target=search_worker, args=(mcts,), daemon=True)
         threads.append(t)
@@ -157,7 +154,6 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
         t.join()
 
     elapsed = time.time() - start_time
-    collector.stop()
 
     # 汇总所有树的着法访问次数
     move_visits = {}  # move -> total_visit_count
