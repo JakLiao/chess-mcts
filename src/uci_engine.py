@@ -463,16 +463,23 @@ class UCIEngine:
             for wid in range(self.num_workers)
         ]
 
-        # 并行执行所有 worker
-        results = self._pool.map(mcts_worker, tasks)
+        # Build move-to-UCI map for current position
+        move_to_uci = {}
+        if self.current_state is not None:
+            for lm in self.current_state.generate_legal_moves():
+                move_to_uci[str(lm)] = _format_uci_move(lm)
 
-        # 汇总
+        # 流式汇总（imap_unordered：每个 worker 完成后立即处理）
         all_visits: Dict[str, int] = defaultdict(int)
         total_visits = 0
         eval_sum = 0.0
         valid = 0
+        workers_done = 0
 
-        for result in results:
+        # 用 imap_unordered 流式获取结果
+        for result in self._pool.imap_unordered(mcts_worker, tasks):
+            workers_done += 1
+
             if result.get('error'):
                 print(f"[engine] Worker error: {result['error']}", file=sys.stderr)
                 continue
@@ -482,29 +489,28 @@ class UCIEngine:
                 total_visits += count
             eval_sum += result.get('eval', 0.0)
 
+            elapsed = time.time() - start_time
+            nps = total_visits / elapsed if elapsed > 0 else 0
+            avg_eval = eval_sum / valid if valid else 0.0
+
+            # 流式发送每条 PV（按 visit 排序）
+            sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
+            for rank, (mv_str, visits) in enumerate(sorted_moves[:self.multipv], 1):
+                pv_uci = move_to_uci.get(mv_str, mv_str)
+                self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
+                      f"multipv {rank} nodes {total_visits} nps {int(nps)} "
+                      f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
+                      f"pv {pv_uci}")
+
+        # 最终汇总
         elapsed = time.time() - start_time
         nps = total_visits / elapsed if elapsed > 0 else 0
         sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
         avg_eval = eval_sum / valid if valid else 0.0
 
-        # Build move-to-UCI map for current position
-        move_to_uci = {}
-        if self.current_state is not None:
-            for lm in self.current_state.generate_legal_moves():
-                move_to_uci[str(lm)] = _format_uci_move(lm)
-
-        # 发送 info（多 PV）
-        for rank, (mv_str, visits) in enumerate(sorted_moves[:self.multipv], 1):
-            pv_uci = move_to_uci.get(mv_str, mv_str)
-            self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
-                  f"multipv {rank} nodes {total_visits} nps {int(nps)} "
-                  f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
-                  f"pv {pv_uci}")
-
         best_move_str = sorted_moves[0][0] if sorted_moves else None
         best_move_obj = None
         if best_move_str:
-            # 尝试匹配 Move 对象
             for lm in self.current_state.generate_legal_moves():
                 if str(lm) == best_move_str:
                     best_move_obj = lm
