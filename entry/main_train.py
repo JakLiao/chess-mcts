@@ -172,7 +172,7 @@ def main():
         print("预训练阶段: 监督学习")
         print("="*60)
 
-        from pretrain_data import (
+        from src.pretrain_data import (
             load_polgar_puzzles,
             generate_training_samples,
             ensure_puzzle_data,
