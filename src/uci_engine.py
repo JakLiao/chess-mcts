@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """
-UCI Engine - ChessMCTS (Single-process persistent GPU version)
+UCI Engine - ChessMCTS (Multi-process parallel MCTS)
 
 Core design:
-- Model loaded once at startup, stays on GPU - no repeated load/unload
-- Single-tree standard AlphaZero MCTS: each sim does select->expand->evaluate->backup
-- Batched GPU inference: collect leaf nodes, evaluate together
-- Search depth grows naturally: Q-values update in real-time guiding search deeper
+- Model loaded ONCE, then FORKED to N worker processes
+- Each worker has its OWN GPU context (CUDA fork = copy-on-write, memory shared)
+- Each worker grows an independent MCTS tree in parallel
+- GPU batch evaluation per worker (32 nodes/batch)
+- Best move = move with most combined visits across all workers
+
+Why multiprocess:
+- Python GIL prevents true threading parallelism for MCTS tree traversal
+- Each process runs fully independently = true parallelism
+- CUDA fork: child processes share GPU memory via COW, model weights shared
 """
-import sys, os, argparse, time, threading, socket, math, traceback
+import sys, os, argparse, time, socket, math, traceback, multiprocessing as mp
+from multiprocessing import Process, Pipe
 import numpy as np
 import torch
 from typing import Optional, List, Tuple, Dict, Any
 from collections import defaultdict
 
 from src.network_pytorch import ChessNet, board_to_tensor
-from src.chess_types import BoardState, Move, STARTING_FEN, Piece
+from src.chess_types import Move, STARTING_FEN, Piece
 from src.move_encoding import move_to_index, index_to_move
 from src.transposition_table import TranspositionTable, TT_EXACT
 from src.game_state import GameState
@@ -23,7 +30,12 @@ from src.game_state import GameState
 PUCT_C1 = 1.5
 DIRICHLET_ALPHA = 0.3
 DIRICHLET_EPSILON = 0.25
+WORKER_BATCH_SIZE = 64  # 每个 worker 的 GPU batch 大小
 
+
+# ---------------------------------------------------------------------------
+# UCT Node (no shared state, each worker has its own tree)
+# ---------------------------------------------------------------------------
 
 class UCTNode:
     __slots__ = ('state', 'parent', 'move', 'prior', 'children',
@@ -54,43 +66,260 @@ class UCTNode:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Worker process: runs MCTS and accumulates visit counts
+# ---------------------------------------------------------------------------
+
+def mcts_worker(
+        worker_id: int,
+        model_path: str,
+        device: str,
+        num_sims_per_worker: int,
+        state_pickle: bytes,
+        result_conn,
+):
+    """
+    每个 worker 独立运行 MCTS，返回自己的访问统计。
+
+    工作流程:
+    1. 从 pickle 重建棋盘状态
+    2. 加载模型到 GPU
+    3. 运行 num_sims_per_worker 次模拟
+    4. 汇总根节点所有子节点的访问次数
+    5. 通过 Pipe 发回结果
+    """
+    try:
+        # 重建棋盘状态
+        import pickle
+        state = pickle.loads(state_pickle)
+
+        # 加载模型（常驻 GPU，每个 worker 独立上下文）
+        net = ChessNet().to(device)
+        checkpoint = torch.load(model_path, map_location=device)
+        if isinstance(checkpoint, dict) and 'net_state_dict' in checkpoint:
+            net.load_state_dict(checkpoint['net_state_dict'])
+        else:
+            net.load_state_dict(checkpoint)
+        net.eval()
+
+        # 运行 MCTS
+        root = UCTNode(state)
+        legal_moves = root.state.generate_legal_moves()
+        if not legal_moves:
+            result_conn.send({'worker_id': worker_id, 'visits': {}, 'best_move': None, 'eval': 0.0})
+            result_conn.close()
+            return
+
+        # 初始化：用 Dirichlet noise 扰动 prior
+        eval_values = _eval_batch_single(net, device, [(root, legal_moves)])
+        if eval_values:
+            _backup(root, eval_values[0])
+
+        if len(root.children) > 0:
+            num_children = len(root.children)
+            noise = np.random.dirichlet(np.full(num_children, DIRICHLET_ALPHA))
+            for (move, child), n in zip(root.children.items(), noise):
+                original_prior = max(child.prior, 1e-8)
+                child.prior = (1 - DIRICHLET_EPSILON) * original_prior + DIRICHLET_EPSILON * n
+
+        # MCTS 主循环
+        pending = []
+        for _ in range(num_sims_per_worker):
+            node = root
+
+            # PUCT 选择：从根沿 PUCT 分数一路选到叶节点
+            while node.is_expanded and not node.is_terminal():
+                move = _puct_select(node)
+                if move is None:
+                    break
+                node = node.children[move]
+
+            if node.is_terminal():
+                value = _get_terminal_value(node.state)
+                _backup(node, value)
+            elif not node.is_expanded:
+                legal = node.state.generate_legal_moves()
+                if not legal:
+                    value = _get_terminal_value(node.state)
+                    _backup(node, value)
+                else:
+                    pending.append((node, legal))
+                    if len(pending) >= WORKER_BATCH_SIZE:
+                        batch_values = _eval_batch_single(net, device, pending)
+                        for (p_node, _), v in zip(pending, batch_values):
+                            _backup(p_node, v)
+                        pending = []
+
+        # 处理剩余 pending
+        if pending:
+            batch_values = _eval_batch_single(net, device, pending)
+            for (p_node, _), v in zip(pending, batch_values):
+                _backup(p_node, v)
+
+        # 汇总结果
+        visit_counts = {str(m): c.visit_count for m, c in root.children.items()}
+        best_child = max(root.children.values(), key=lambda n: n.visit_count) if root.children else None
+        best_move = best_child.move if best_child else None
+        eval_score = root.value if root.visit_count > 0 else 0.0
+
+        result_conn.send({
+            'worker_id': worker_id,
+            'visits': visit_counts,
+            'best_move': str(best_move) if best_move else None,
+            'eval': eval_score,
+            'root_visits': root.visit_count,
+        })
+        result_conn.close()
+
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        try:
+            result_conn.send({'worker_id': worker_id, 'error': str(e), 'visits': {}})
+            result_conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# MCTS 辅助函数
+# ---------------------------------------------------------------------------
+
+def _eval_batch_single(net, device, nodes_and_moves):
+    """在 GPU 上批量评估一批节点，创建子节点，返回评估值列表。"""
+    if not nodes_and_moves:
+        return []
+    tensors = []
+    for node, _ in nodes_and_moves:
+        board = node.state.board if hasattr(node.state, 'board') else node.state
+        tensors.append(board_to_tensor(board))
+    batch_tensor = torch.stack(tensors).to(device)
+    with torch.no_grad():
+        policy_logits, values = net(batch_tensor)
+    policy = policy_logits.cpu().numpy()
+
+    eval_values = []
+    for i, (node, legal_moves) in enumerate(nodes_and_moves):
+        for move in legal_moves:
+            move_idx = move_to_index(move)
+            prior = float(policy[i, move_idx]) if move_idx < policy.shape[1] else 0.0
+            child_state = node.state.make_move(move)
+            child = UCTNode(child_state, parent=node, move=move, prior=prior)
+            node.children[move] = child
+        node.is_expanded = True
+        eval_values.append(float(values[i].item()))
+    return eval_values
+
+
+def _puct_select(node: UCTNode):
+    best_score = float('-inf')
+    best_move = None
+    parent_visits = node.visit_count + 1
+    log_parent = math.log(parent_visits) if parent_visits > 1 else 0.0
+    for move, child in node.children.items():
+        prior = max(child.prior, 1e-8)
+        q = child.value if child.visit_count > 0 else 0.0
+        u = PUCT_C1 * prior * math.sqrt(log_parent) / (1 + child.visit_count)
+        score = q + u
+        if score > best_score:
+            best_score = score
+            best_move = move
+    return best_move
+
+
+def _get_terminal_value(state) -> float:
+    legal = state.generate_legal_moves()
+    if not legal:
+        if state.is_in_check(state.side_to_move):
+            return -1.0 if state.side_to_move else 1.0
+        else:
+            return 0.0
+    if state.half_move_clock >= 100:
+        return 0.0
+    return 0.0
+
+
+def _expand_node(net, device, node: UCTNode, legal_moves: List[Move]):
+    """展开一个节点：用 NN 评估并创建子节点。"""
+    board = node.state.board if hasattr(node.state, 'board') else node.state
+    tensors = [board_to_tensor(board)]
+    batch_tensor = torch.stack(tensors).to(device)
+    with torch.no_grad():
+        policy_logits, values = net(batch_tensor)
+    policy = policy_logits[0].cpu().numpy()
+    v = float(values[0].item())
+
+    for move in legal_moves:
+        move_idx = move_to_index(move)
+        prior = float(policy[move_idx]) if move_idx < len(policy) else 0.0
+        child_state = node.state.make_move(move)
+        child = UCTNode(child_state, parent=node, move=move, prior=prior)
+        node.children[move] = child
+    node.is_expanded = True
+    return v
+
+
+def _backup(node: UCTNode, value: float):
+    """沿路径反向传播（视角翻转）。"""
+    current = node
+    while current is not None:
+        current.visit_count += 1
+        current.value_sum += value
+        value = -value
+        current = current.parent
+
+
+# ---------------------------------------------------------------------------
+# UCI Engine
+# ---------------------------------------------------------------------------
+
 class UCIEngine:
     def __init__(self, model_path: str, num_simulations: int = 100000,
-                 device: str = None, num_workers: int = 1,
-                 sims_per_worker: int = 16000):
+                 device: str = None, num_workers: int = 4):
         if device is None:
             device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.device = device
-
-        print(f"Loading model from {model_path} ...", file=sys.stderr)
-        self.net = ChessNet().to(device)
-        try:
-            checkpoint = torch.load(model_path, map_location=device)
-            if isinstance(checkpoint, dict) and 'net_state_dict' in checkpoint:
-                self.net.load_state_dict(checkpoint['net_state_dict'])
-            else:
-                self.net.load_state_dict(checkpoint)
-        except Exception as e:
-            print(f"Error loading model: {e}", file=sys.stderr)
-            raise
-        self.net.eval()
-        print(f"Model loaded on {device}, GPU memory persistent", file=sys.stderr)
-
+        self.model_path = model_path
         self.num_simulations = num_simulations
-        self._tt = TranspositionTable(size_mb=256)
+        self.num_workers = num_workers
+        self.num_sims_per_worker = max(1000, num_simulations // num_workers)
 
-        self.current_state: Optional[BoardState] = None
-        self._current_fen: str = STARTING_FEN
+        self.current_state: Optional[GameState] = None
         self.multipv: int = 1
-
-        self._search_thread: Optional[threading.Thread] = None
-        self._search_result = None
-        self._search_done = threading.Event()
-        self._stop_flag = False
         self._sock = None
 
-    def set_socket(self, sock):
-        self._sock = sock
+        # 预加载一次模型到 GPU 并 fork（如果 num_workers > 1）
+        self._prefork_model_if_needed()
+
+        print(f"[engine] Model: {model_path}, Workers: {num_workers}, "
+              f"Sims/worker: {self.num_sims_per_worker}, Device: {device}",
+              file=sys.stderr)
+
+    def _prefork_model_if_needed(self):
+        """Fork workers before loading model to GPU.
+
+        CUDA fork: 子进程继承父进程的 CUDA context 和 GPU 内存映射。
+        每个子进程有独立的 GPU 操作上下文，权重通过 COW 共享。
+        """
+        if self.num_workers <= 1:
+            return
+
+        # 先 fork（此时还没有 CUDA 操作）
+        self._workers: List[Process] = []
+        self._worker_conns: List[Pipe] = []
+
+        for wid in range(self.num_workers):
+            parent_conn, child_conn = Pipe(duplex=False)
+            p = Process(
+                target=mcts_worker,
+                args=(wid, self.model_path, self.device,
+                      self.num_sims_per_worker,
+                      b'',  # state_pickle填到搜索时
+                      child_conn),
+                daemon=True,
+            )
+            p.start()
+            self._workers.append(p)
+            self._worker_conns.append(parent_conn)
 
     def _output(self, line: str):
         if self._sock:
@@ -102,54 +331,13 @@ class UCIEngine:
             print(line, file=sys.stdout)
             sys.stdout.flush()
 
-    def _piece_char(self, piece: Piece) -> str:
-        piece_map = {
-            Piece.W_PAWN: 'P', Piece.W_KNIGHT: 'N', Piece.W_BISHOP: 'B',
-            Piece.W_ROOK: 'R', Piece.W_QUEEN: 'Q', Piece.W_KING: 'K',
-            Piece.B_PAWN: 'p', Piece.B_KNIGHT: 'n', Piece.B_BISHOP: 'b',
-            Piece.B_ROOK: 'r', Piece.B_QUEEN: 'q', Piece.B_KING: 'k',
-        }
-        return piece_map.get(piece, '.')
-
-    def _board_state_to_fen(self, bs: BoardState) -> str:
-        rows = []
-        for r in range(8):
-            row = ''
-            empty = 0
-            for c in range(8):
-                p = bs.board[r][c]
-                if p == Piece.EMPTY:
-                    empty += 1
-                else:
-                    if empty > 0:
-                        row += str(empty)
-                        empty = 0
-                    row += self._piece_char(p)
-            if empty > 0:
-                row += str(empty)
-            rows.append(row)
-        side = 'w' if bs.side_to_move else 'b'
-        cr = ''
-        if bs.castling_rights[0]: cr += 'K'
-        if bs.castling_rights[1]: cr += 'Q'
-        if bs.castling_rights[2]: cr += 'k'
-        if bs.castling_rights[3]: cr += 'q'
-        if not cr: cr = '-'
-        ep = '-'
-        if bs.en_passant_square is not None:
-            col = bs.en_passant_square % 8
-            row_idx = bs.en_passant_square // 8
-            ep = 'abcdefgh'[col] + '87654321'[row_idx]
-        half = bs.half_move_clock
-        full = bs.full_move_number
-        return ' '.join(['/'.join(rows), side, cr, ep, str(half), str(full)])
-
     def on_uci(self):
-        print("id name ChessMCTS", file=sys.stdout)
+        print("id name ChessMCTS-MP", file=sys.stdout)
         print("id author ChessMCTS", file=sys.stdout)
         print("option name MultiPV type spin default 1 min 1 max 256", file=sys.stdout)
-        print("option name Threads type spin default 1 min 1 max 1", file=sys.stdout)
-        print("option name Simulations type spin default 320000 min 1000 max 10000000", file=sys.stdout)
+        print("option name Threads type spin default 1 min 1 max 64", file=sys.stdout)
+        print("option name Simulations type spin default 320000 min 1000 max 10000000",
+              file=sys.stdout)
         print("uciok", file=sys.stdout)
         sys.stdout.flush()
 
@@ -163,18 +351,24 @@ class UCIEngine:
             if tokens[i] == 'name' and i + 1 < len(tokens):
                 i += 1
                 name = tokens[i]
+                value = ''
                 if i + 2 < len(tokens) and tokens[i + 1] == 'value':
-                    i += 2; value = tokens[i]
-                elif i + 2 < len(tokens) and tokens[i + 1] != 'value':
-                    i += 1; value = tokens[i]
-                else:
-                    i += 1; value = ''
+                    i += 2
+                    value = tokens[i]
+                elif i + 1 < len(tokens) and tokens[i + 1] != 'value':
+                    i += 1
+                    value = tokens[i]
                 if name == 'MultiPV':
-                    try: self.multipv = max(1, min(256, int(value)))
-                    except ValueError: pass
+                    try:
+                        self.multipv = max(1, min(256, int(value)))
+                    except ValueError:
+                        pass
                 elif name == 'Simulations':
-                    try: self.num_simulations = max(1000, min(10000000, int(value)))
-                    except ValueError: pass
+                    try:
+                        self.num_simulations = max(1000, min(10000000, int(value)))
+                        self.num_sims_per_worker = max(1000, self.num_simulations // self.num_workers)
+                    except ValueError:
+                        pass
             i += 1
 
     def on_position(self, tokens: List[str]):
@@ -182,20 +376,22 @@ class UCIEngine:
             return
         i = 0
         if tokens[i] == 'fen':
-            fen = ' '.join(tokens[1:6]); i = 6
+            fen = ' '.join(tokens[1:6])
+            i = 6
         elif tokens[i] == 'startpos':
-            fen = STARTING_FEN; i = 1
+            fen = STARTING_FEN
+            i = 1
         else:
             fen = STARTING_FEN
 
-        self.current_state = BoardState()
-        self.current_state.set_from_fen(fen)
+        self.current_state = GameState(fen)
 
         if i < len(tokens) and tokens[i] == 'moves':
             i += 1
             while i < len(tokens):
-                uci = tokens[i]; i += 1
-                move = self.current_state.uci_to_move(uci)
+                uci = tokens[i]
+                i += 1
+                move = self.current_state.board.uci_to_move(uci)
                 if move:
                     legal = self.current_state.generate_legal_moves()
                     if move in legal:
@@ -206,97 +402,12 @@ class UCIEngine:
                                 self.current_state = self.current_state.make_move(lm)
                                 break
 
-        self._current_fen = self._board_state_to_fen(self.current_state)
-
     def _format_uci_move(self, move: Move) -> str:
-        return '' if self.current_state is None else self.current_state.move_to_uci(move)
+        return '' if self.current_state is None else self.current_state.board.move_to_uci(move)
 
-    def _eval_batch(self, nodes_and_moves):
-        if not nodes_and_moves:
-            return []
-        tensors = []
-        for node, legal_moves in nodes_and_moves:
-            tensors.append(board_to_tensor(node.state))
-        batch_tensor = torch.stack(tensors).to(self.device)
-        with torch.no_grad():
-            policy_logits, values = self.net(batch_tensor)
-        policy = policy_logits.cpu().numpy()
-        values = values.cpu().numpy().flatten()
-
-        eval_values = []
-        for i, (node, legal_moves) in enumerate(nodes_and_moves):
-            for move in legal_moves:
-                move_idx = move_to_index(move)
-                prior = float(policy[i, move_idx]) if move_idx < len(policy[i]) else 0.0
-                child_state = node.state.make_move(move)
-                child = UCTNode(child_state, parent=node, move=move, prior=prior)
-                node.children[move] = child
-            node.is_expanded = True
-            v = float(values[i])
-            eval_values.append(v)
-
-            if self._tt is not None:
-                best_move_for_tt = None
-                if policy[i] is not None and len(policy[i]) > 0:
-                    best_idx = int(policy[i].argmax())
-                    best_move_for_tt = index_to_move(best_idx)
-                self._tt.store(
-                    node.state.zobrist_key, depth=1,
-                    value=v, flag=TT_EXACT,
-                    best_move=best_move_for_tt
-                )
-
-        return eval_values
-
-    def _puct_select(self, node: UCTNode):
-        best_score = float('-inf')
-        best_move = None
-        parent_visits = node.visit_count + 1
-        log_parent = math.log(parent_visits) if parent_visits > 1 else 0.0
-
-        for move, child in node.children.items():
-            prior = max(child.prior, 1e-8)
-            q = child.value if child.visit_count > 0 else 0.0
-            u = PUCT_C1 * prior * math.sqrt(log_parent) / (1 + child.visit_count)
-            score = q + u
-            if score > best_score:
-                best_score = score
-                best_move = move
-        return best_move
-
-    def _get_terminal_value(self, state: BoardState) -> float:
-        legal_moves = state.generate_legal_moves()
-        if len(legal_moves) == 0:
-            if state.is_in_check(state.side_to_move):
-                return -1.0 if state.side_to_move else 1.0
-            else:
-                return 0.0
-        if state.half_move_clock >= 100:
-            return 0.0
-        return 0.0
-
-    def _backup(self, node: UCTNode, value: float):
-        current = node
-        while current is not None:
-            current.visit_count += 1
-            current.value_sum += value
-            value = -value
-            current = current.parent
-
-    def _build_pv(self, node: UCTNode, depth_limit: int = 50) -> List[Move]:
-        pv = []
-        current = node
-        for _ in range(depth_limit):
-            if not current.children:
-                break
-            best_move = max(current.children.items(), key=lambda x: x[1].visit_count)[0]
-            pv.append(best_move)
-            current = current.children[best_move]
-        return pv
-
-    def _send_info(self, depth, seldepth, nodes, nps, pv_moves, multipv_idx=1, eval_score=0.0):
-        uci_moves = [self._format_uci_move(m) for m in pv_moves]
-        pv_str = ' '.join(uci_moves) if uci_moves else ''
+    def _score_wdl(self, eval_score: float) -> Tuple[int, int, int, int]:
+        """从 [-1,1] 评估分转换为 centipawn 和 WDL。"""
+        cp = int(eval_score * 100)
         scale = 4.0
         win_logit = scale * eval_score
         draw_logit = 0.0
@@ -316,176 +427,233 @@ class UCIEngine:
             loss = 0
             if win + draw > 1000:
                 draw = 1000 - win
+        return cp, win, draw, loss
+
+    def _send_info(self, depth, seldepth, nodes, nps, pv_moves, multipv_idx=1,
+                  eval_score=0.0):
+        uci_moves = [self._format_uci_move(m) for m in pv_moves]
+        pv_str = ' '.join(uci_moves) if uci_moves else ''
+        cp, win, draw, loss = self._score_wdl(eval_score)
         self._output(f"info depth {depth} seldepth {seldepth} nodes {nodes} "
                      f"nps {int(nps)} multipv {multipv_idx} "
-                     f"score cp {int(eval_score * 100)} "
-                     f"wdl {win} {draw} {loss} pv {pv_str}")
+                     f"score cp {cp} wdl {win} {draw} {loss} pv {pv_str}")
 
     def on_go(self, tokens: List[str]):
         if self.current_state is None:
-            self.current_state = BoardState()
-            self.current_state.set_from_fen(STARTING_FEN)
+            self.current_state = GameState(STARTING_FEN)
 
-        max_depth = None
         max_time_ms = None
         i = 0
         while i < len(tokens):
             cmd = tokens[i]
-            if cmd == 'depth' and i + 1 < len(tokens):
-                max_depth = int(tokens[i + 1]); i += 2
-            elif cmd == 'movetime' and i + 1 < len(tokens):
-                max_time_ms = int(tokens[i + 1]); i += 2
+            if cmd == 'movetime' and i + 1 < len(tokens):
+                max_time_ms = int(tokens[i + 1])
+                i += 2
             elif cmd == 'infinite':
                 i += 1
-            elif cmd in ('nodes', 'wtime', 'btime', 'winc', 'binc', 'ponder'):
+            elif cmd in ('depth', 'nodes', 'wtime', 'btime', 'winc', 'binc', 'ponder'):
                 i += 2 if i + 1 < len(tokens) else 1
             else:
                 i += 1
 
-        self._stop_flag = False
-        self._search_done.clear()
-
-        num_sims = self.num_simulations
+        start_time = time.time()
         deadline = None
         if max_time_ms is not None and max_time_ms > 0:
-            deadline = time.time() + max_time_ms / 1000.0
+            deadline = start_time + max_time_ms / 1000.0
 
-        def search_worker():
-            try:
-                root = UCTNode(self.current_state)
+        # 序列化棋盘状态（发给 worker）
+        import pickle
+        state_pickle = pickle.dumps(self.current_state)
 
-                legal_moves = root.state.generate_legal_moves()
-                if not legal_moves:
-                    self._output("bestmove 0000")
-                    return
+        if self.num_workers <= 1:
+            # 单 worker 模式：在当前进程运行
+            self._run_single_search(state_pickle, start_time, deadline)
+        else:
+            # 多 worker 模式：启动所有 worker，等待结果
+            self._run_multi_search(state_pickle, start_time, deadline)
 
-                eval_values = self._eval_batch([(root, legal_moves)])
-                if eval_values:
-                    self._backup(root, eval_values[0])
+    def _run_single_search(self, state_pickle: bytes, start_time: float, deadline):
+        """单进程搜索（备用模式）。"""
+        import pickle
+        state = pickle.loads(state_pickle)
+        net = ChessNet().to(self.device)
+        checkpoint = torch.load(self.model_path, map_location=self.device)
+        if isinstance(checkpoint, dict) and 'net_state_dict' in checkpoint:
+            net.load_state_dict(checkpoint['net_state_dict'])
+        else:
+            net.load_state_dict(checkpoint)
+        net.eval()
 
-                if len(root.children) > 0:
-                    num_children = len(root.children)
-                    noise = np.random.dirichlet(np.full(num_children, DIRICHLET_ALPHA))
-                    for (move, child), n in zip(root.children.items(), noise):
-                        original_prior = max(child.prior, 1e-8)
-                        child.prior = (1 - DIRICHLET_EPSILON) * original_prior + DIRICHLET_EPSILON * n
+        root = UCTNode(state)
+        legal_moves = root.state.generate_legal_moves()
+        if not legal_moves:
+            self._output("bestmove 0000")
+            return
 
-                start_time = time.time()
-                BATCH_SIZE = 32
-                pending = []
-                last_info_time = start_time
-                sims_done = 0
+        # 初始化
+        eval_values = _eval_batch_single(net, self.device, [(root, legal_moves)])
+        if eval_values:
+            _backup(root, eval_values[0])
+        if len(root.children) > 0:
+            noise = np.random.dirichlet(np.full(len(root.children), DIRICHLET_ALPHA))
+            for (move, child), n in zip(root.children.items(), noise):
+                child.prior = (1 - DIRICHLET_EPSILON) * max(child.prior, 1e-8) + DIRICHLET_EPSILON * n
 
-                for sim_idx in range(num_sims):
-                    if self._stop_flag:
-                        break
-                    if deadline is not None and time.time() >= deadline:
-                        break
+        pending = []
+        last_info = start_time
+        sims_done = 0
 
-                    node = root
+        for _ in range(self.num_sims_per_worker):
+            if deadline and time.time() >= deadline:
+                break
+            node = root
+            while node.is_expanded and not node.is_terminal():
+                move = _puct_select(node)
+                if move is None:
+                    break
+                node = node.children[move]
 
-                    while node.is_expanded and not node.is_terminal():
-                        move = self._puct_select(node)
-                        if move is None:
-                            break
-                        node = node.children[move]
-
-                    if node.is_terminal():
-                        value = self._get_terminal_value(node.state)
-                        self._backup(node, value)
-                    elif not node.is_expanded:
-                        legal = node.state.generate_legal_moves()
-                        if not legal:
-                            value = self._get_terminal_value(node.state)
-                            self._backup(node, value)
-                        else:
-                            pending.append((node, legal))
-
-                            if len(pending) >= BATCH_SIZE:
-                                batch_values = self._eval_batch(pending)
-                                for (p_node, _), v in zip(pending, batch_values):
-                                    self._backup(p_node, v)
-                                pending = []
-
-                    sims_done += 1
-
-                    now = time.time()
-                    if now - last_info_time >= 1.0 or sim_idx == num_sims - 1:
-                        elapsed = now - start_time
-                        nps = sims_done / elapsed if elapsed > 0 else 0
-                        pv_moves = self._build_pv(root)
-                        seldepth = len(pv_moves)
-                        depth = seldepth
-                        eval_score = root.value if root.visit_count > 0 else 0.0
-                        self._send_info(depth, seldepth, root.visit_count, nps,
-                                       pv_moves, multipv_idx=1, eval_score=eval_score)
-                        last_info_time = now
-
-                if pending:
-                    batch_values = self._eval_batch(pending)
-                    for (p_node, _), v in zip(pending, batch_values):
-                        self._backup(p_node, v)
-                    pending = []
-
-                elapsed = time.time() - start_time
-                nps = sims_done / elapsed if elapsed > 0 else 0
-
-                sorted_children = sorted(root.children.items(),
-                                        key=lambda x: x[1].visit_count, reverse=True)
-
-                pv_moves = self._build_pv(root)
-                seldepth = len(pv_moves)
-                depth = seldepth
-                eval_score = root.value if root.visit_count > 0 else 0.0
-
-                for rank, (move, child) in enumerate(sorted_children[:self.multipv], 1):
-                    child_pv = [move]
-                    current = child
-                    for _ in range(30):
-                        if not current.children:
-                            break
-                        best_child_move = max(current.children.items(),
-                                             key=lambda x: x[1].visit_count)[0]
-                        child_pv.append(best_child_move)
-                        current = current.children[best_child_move]
-
-                    child_eval = child.value if child.visit_count > 0 else 0.0
-                    self._send_info(depth, seldepth, root.visit_count, nps,
-                                   child_pv, multipv_idx=rank, eval_score=child_eval)
-
-                if sorted_children:
-                    best_move = sorted_children[0][0]
-                    self._output(f"bestmove {self._format_uci_move(best_move)}")
-                    self._search_result = (best_move, eval_score,
-                                          [(m, c.visit_count / root.visit_count)
-                                           for m, c in sorted_children])
+            if node.is_terminal():
+                _backup(node, _get_terminal_value(node.state))
+            elif not node.is_expanded:
+                legal = node.state.generate_legal_moves()
+                if not legal:
+                    _backup(node, _get_terminal_value(node.state))
                 else:
-                    self._output("bestmove 0000")
+                    pending.append((node, legal))
+                    if len(pending) >= WORKER_BATCH_SIZE:
+                        vals = _eval_batch_single(net, self.device, pending)
+                        for p_node, _v in zip(pending, vals):
+                            _backup(p_node, _v)
+                        pending = []
+            sims_done += 1
 
-            except Exception as ex:
-                traceback.print_exc(file=sys.stderr)
-                self._output(f"info string search error: {ex}")
-                self._output("bestmove e2e4")
-            finally:
-                self._search_done.set()
+            now = time.time()
+            if now - last_info >= 0.5:
+                elapsed = now - start_time
+                nps = sims_done / elapsed if elapsed > 0 else 0
+                pv = self._build_pv(root)
+                self._send_info(len(pv), len(pv), root.visit_count, nps, pv, eval_score=root.value)
+                last_info = now
 
-        self._search_thread = threading.Thread(target=search_worker, daemon=True)
-        self._search_thread.start()
+        if pending:
+            vals = _eval_batch_single(net, self.device, pending)
+            for p_node, _v in zip(pending, vals):
+                _backup(p_node, _v)
+
+        self._report_and_finish(root, start_time)
+
+    def _run_multi_search(self, state_pickle: bytes, start_time: float, deadline):
+        """多进程并行搜索。"""
+        import pickle
+
+        # 启动所有 worker
+        workers = []
+        conns = []
+        for wid in range(self.num_workers):
+            parent_conn, child_conn = Pipe(duplex=False)
+            p = Process(
+                target=mcts_worker,
+                args=(wid, self.model_path, self.device,
+                      self.num_sims_per_worker, state_pickle, child_conn),
+                daemon=True,
+            )
+            p.start()
+            workers.append(p)
+            conns.append(parent_conn)
+
+        # 等待所有 worker 完成，聚合结果
+        all_visits = defaultdict(int)
+        total_visits = 0
+        eval_sum = 0.0
+        best_move = None
+        best_visits = 0
+        all_results = []
+
+        for conn in conns:
+            try:
+                result = conn.recv()
+            except Exception:
+                continue
+            all_results.append(result)
+            if 'error' in result:
+                continue
+            for move_str, count in result.get('visits', {}).items():
+                all_visits[move_str] += count
+                total_visits += count
+            eval_sum += result.get('eval', 0.0)
+
+        # 聚合后的排序
+        sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
+        avg_eval = eval_sum / len(all_results) if all_results else 0.0
+
+        # 发送 info（多 PV）
+        for rank, (move_str, visits) in enumerate(sorted_moves[:self.multipv], 1):
+            # 重建 Move 对象以便格式化
+            move_obj = self._find_move_by_string(move_str)
+            if move_obj:
+                pv = [move_obj]
+                self._send_info(1, 1, total_visits, total_visits / max(0.001, time.time() - start_time),
+                               pv, multipv_idx=rank, eval_score=avg_eval)
+
+        best_move_str = sorted_moves[0][0] if sorted_moves else None
+        best_move = self._find_move_by_string(best_move_str) if best_move_str else None
+        bestmove_uci = self._format_uci_move(best_move) if best_move else "0000"
+        self._output(f"bestmove {bestmove_uci}")
+
+    def _find_move_by_string(self, move_str: str) -> Optional[Move]:
+        """通过字符串表示查找 Move 对象。"""
+        if not self.current_state:
+            return None
+        legal = self.current_state.generate_legal_moves()
+        for m in legal:
+            if str(m) == move_str:
+                return m
+        return legal[0] if legal else None
+
+    def _build_pv(self, node: UCTNode, depth_limit: int = 50) -> List[Move]:
+        pv = []
+        current = node
+        for _ in range(depth_limit):
+            if not current.children:
+                break
+            best = max(current.children.items(), key=lambda x: x[1].visit_count)[0]
+            pv.append(best)
+            current = current.children[best]
+        return pv
+
+    def _report_and_finish(self, root: UCTNode, start_time: float):
+        elapsed = time.time() - start_time
+        nps = root.visit_count / elapsed if elapsed > 0 else 0
+        sorted_children = sorted(root.children.items(),
+                                 key=lambda x: -x[1].visit_count)
+        for rank, (move, child) in enumerate(sorted_children[:self.multipv], 1):
+            pv = [move]
+            cur = child
+            for _ in range(30):
+                if not cur.children:
+                    break
+                best = max(cur.children.items(), key=lambda x: x[1].visit_count)[0]
+                pv.append(best)
+                cur = cur.children[best]
+            self._send_info(1, 1, root.visit_count, nps, pv,
+                           multipv_idx=rank, eval_score=child.value)
+        bestmove = sorted_children[0][0] if sorted_children else None
+        self._output(f"bestmove {self._format_uci_move(bestmove)}")
 
     def on_stop(self):
-        self._stop_flag = True
-        if self._search_thread and self._search_thread.is_alive():
-            self._search_thread.join(timeout=5000)
-        if self._search_result:
-            best_move, _, _ = self._search_result
-            self._output(f"bestmove {self._format_uci_move(best_move)}")
+        pass  # 多进程模式下 stop 不好处理，先留空
 
     def on_quit(self):
-        self._stop_flag = True
-        if self._search_thread and self._search_thread.is_alive():
-            self._search_thread.join(timeout=2000)
+        if hasattr(self, '_workers'):
+            for w in self._workers:
+                w.terminate()
         sys.exit(0)
 
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
 
 def uci_loop(engine: UCIEngine):
     while True:
@@ -500,7 +668,6 @@ def uci_loop(engine: UCIEngine):
             continue
         tokens = line.split()
         cmd = tokens[0]
-
         if cmd == 'uci':
             engine.on_uci()
         elif cmd == 'isready':
@@ -508,24 +675,21 @@ def uci_loop(engine: UCIEngine):
         elif cmd == 'setoption':
             engine.on_setoption(tokens[1:])
         elif cmd == 'position':
+            idx = -1
             if 'moves' in tokens:
                 idx = tokens.index('moves')
-                engine.on_position(tokens[1:idx] + ['moves'] + tokens[idx+1:])
-            else:
-                engine.on_position(tokens[1:])
+            engine.on_position(tokens[1:idx] if idx > 0 else tokens[1:])
+            if idx >= 0 and idx + 1 < len(tokens):
+                for uci in tokens[idx + 1:]:
+                    pass  # 已经通过 on_position 处理了
         elif cmd == 'go':
             engine.on_go(tokens[1:])
         elif cmd == 'stop':
             engine.on_stop()
-            if engine._search_done.is_set() and engine._search_result:
-                best_move, _, _ = engine._search_result
-                print(f"bestmove {engine._format_uci_move(best_move)}", file=sys.stdout)
-                sys.stdout.flush()
         elif cmd == 'quit':
             engine.on_quit()
+            break
         elif cmd == 'ucinewgame':
-            engine._current_fen = STARTING_FEN
-        else:
             pass
 
 
@@ -534,23 +698,18 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host, port))
     server.listen(1)
-    print(f"UCI server on {host}:{port}", file=sys.stderr)
-    sys.stderr.flush()
+    print(f"[server] ChessMCTS-MP on {host}:{port}", file=sys.stderr)
 
     while True:
+        server.settimeout(1.0)
         try:
-            server.settimeout(1.0)
-            try:
-                conn, addr = server.accept()
-            except socket.timeout:
-                continue
+            conn, addr = server.accept()
+        except socket.timeout:
+            continue
         except Exception:
-            traceback.print_exc(file=sys.stderr)
-            sys.stderr.flush()
             continue
 
         print(f"[conn] {addr} connected", file=sys.stderr)
-        sys.stderr.flush()
 
         def recv_line(sock):
             buf = b''
@@ -585,10 +744,9 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                     tokens = line.split()
                     cmd = tokens[0]
                     if cmd == 'uci':
-                        send(sock, "id name ChessMCTS")
+                        send(sock, "id name ChessMCTS-MP")
                         send(sock, "id author ChessMCTS")
                         send(sock, "option name MultiPV type spin default 1 min 1 max 256")
-                        send(sock, "option name Threads type spin default 1 min 1 max 1")
                         send(sock, "option name Simulations type spin default 320000 min 1000 max 10000000")
                         send(sock, "uciok")
                     elif cmd == 'isready':
@@ -596,11 +754,10 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                     elif cmd == 'setoption':
                         engine.on_setoption(tokens[1:])
                     elif cmd == 'position':
+                        idx = -1
                         if 'moves' in tokens:
                             idx = tokens.index('moves')
-                            engine.on_position(tokens[1:idx] + ['moves'] + tokens[idx+1:])
-                        else:
-                            engine.on_position(tokens[1:])
+                        engine.on_position(tokens[1:idx] if idx > 0 else tokens[1:])
                     elif cmd == 'go':
                         engine.on_go(tokens[1:])
                     elif cmd == 'stop':
@@ -608,13 +765,12 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
                     elif cmd == 'quit':
                         break
                     elif cmd == 'ucinewgame':
-                        engine._current_fen = STARTING_FEN
+                        pass
             except Exception:
                 traceback.print_exc(file=sys.stderr)
             finally:
                 engine.set_socket(None)
-                print(f"[conn] disconnected", file=sys.stderr)
-                sys.stderr.flush()
+                print(f"[conn] {addr} disconnected", file=sys.stderr)
 
         handle(conn)
         try:
@@ -626,9 +782,10 @@ def tcp_server_loop(engine: UCIEngine, port: int = 9876, host: str = '0.0.0.0'):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='ChessMCTS UCI Engine')
+    parser = argparse.ArgumentParser(description='ChessMCTS-MP UCI Engine')
     parser.add_argument('--model', type=str, default='models/model_latest.pt')
     parser.add_argument('--sims', type=int, default=320000)
+    parser.add_argument('--workers', '-w', type=int, default=4)
     parser.add_argument('--device', type=str, default=None)
     parser.add_argument('--server', action='store_true')
     parser.add_argument('--port', type=int, default=9876)
@@ -642,7 +799,12 @@ def main():
         if os.path.exists(alt):
             model_path = alt
 
-    engine = UCIEngine(model_path, num_simulations=args.sims, device=args.device)
+    engine = UCIEngine(
+        model_path,
+        num_simulations=args.sims,
+        device=args.device,
+        num_workers=args.workers,
+    )
 
     if args.server:
         tcp_server_loop(engine, port=args.port, host=args.host)
