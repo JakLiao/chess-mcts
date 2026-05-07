@@ -18,6 +18,7 @@ import os
 import math
 import time
 import socket
+import threading
 import multiprocessing as mp
 from collections import defaultdict
 from typing import Optional, List, Dict, Tuple
@@ -485,30 +486,74 @@ class UCIEngine:
         valid = 0
         workers_done = 0
 
-        # 用 imap_unordered 流式获取结果
-        for result in self._pool.imap_unordered(mcts_worker, tasks):
-            workers_done += 1
+        # 定期更新的共享状态（用于跨线程）
+        latest_info = {
+            'sorted_moves': [],
+            'total_visits': 0,
+            'nps': 0,
+            'avg_eval': 0.0,
+            'elapsed': 0.0,
+            'depth': depth_limit or 1,
+        }
+        stop_periodic = threading.Event()
 
-            if result.get('error'):
-                print(f"[engine] Worker error: {result['error']}", file=sys.stderr)
-                continue
-            valid += 1
-            for mv_uci, count in result.get('visits', {}).items():
-                all_visits[mv_uci] += count
-                total_visits += count
-            eval_sum += result.get('eval', 0.0)
+        def periodic_updater():
+            """每 0.5 秒发送一次最新 PV 信息，让 Nibbler 持续显示分析面板"""
+            while not stop_periodic.wait(0.5):
+                with threading.Lock():
+                    sorted_moves = latest_info['sorted_moves']
+                    total_visits = latest_info['total_visits']
+                    nps = latest_info['nps']
+                    avg_eval = latest_info['avg_eval']
+                    elapsed = latest_info['elapsed']
+                    depth = latest_info['depth']
+                if not sorted_moves:
+                    continue
+                for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
+                    self._output(f"info depth {depth} seldepth {depth} "
+                          f"multipv {rank} nodes {total_visits} nps {int(nps)} "
+                          f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
+                          f"pv {mv_uci}")
 
-            elapsed = time.time() - start_time
-            nps = total_visits / elapsed if elapsed > 0 else 0
-            avg_eval = eval_sum / valid if valid else 0.0
+        updater_thread = threading.Thread(target=periodic_updater, daemon=True)
+        updater_thread.start()
 
-            # 流式发送每条 PV（按 visit 排序，UCI 字符串直接可用）
-            sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
-            for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
-                self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
-                      f"multipv {rank} nodes {total_visits} nps {int(nps)} "
-                      f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
-                      f"pv {mv_uci}")
+        try:
+            # 用 imap_unordered 流式获取结果
+            for result in self._pool.imap_unordered(mcts_worker, tasks):
+                workers_done += 1
+
+                if result.get('error'):
+                    print(f"[engine] Worker error: {result['error']}", file=sys.stderr)
+                    continue
+                valid += 1
+                for mv_uci, count in result.get('visits', {}).items():
+                    all_visits[mv_uci] += count
+                    total_visits += count
+                eval_sum += result.get('eval', 0.0)
+
+                elapsed = time.time() - start_time
+                nps = total_visits / elapsed if elapsed > 0 else 0
+                avg_eval = eval_sum / valid if valid else 0.0
+
+                # 更新共享状态
+                sorted_moves = sorted(all_visits.items(), key=lambda x: -x[1])
+                with threading.Lock():
+                    latest_info['sorted_moves'] = sorted_moves
+                    latest_info['total_visits'] = total_visits
+                    latest_info['nps'] = nps
+                    latest_info['avg_eval'] = avg_eval
+                    latest_info['elapsed'] = elapsed
+
+                # 立即发送当前最佳 PV（与定期更新互补）
+                for rank, (mv_uci, visits) in enumerate(sorted_moves[:self.multipv], 1):
+                    self._output(f"info depth {depth_limit or 1} seldepth {depth_limit or 1} "
+                          f"multipv {rank} nodes {total_visits} nps {int(nps)} "
+                          f"score cp {int(avg_eval * 100)} time {int(elapsed * 1000)} "
+                          f"pv {mv_uci}")
+        finally:
+            stop_periodic.set()
+            updater_thread.join(timeout=2.0)
 
         # 最终汇总
         elapsed = time.time() - start_time
@@ -522,6 +567,16 @@ class UCIEngine:
               f"({nps:.0f} nps), bestmove={best_move_str}",
               file=sys.stderr)
         self._output(f"bestmove {best_move_str or '0000'}")
+
+        # === Nibbler 兼容性：bestmove 后持续发送 keep-alive ===
+        # Nibbler 在收到 bestmove 后会立即断开或停止解析，导致分析面板消失
+        # 持续发送 info string 让 Nibbler bridge 保持活跃，分析面板不会立即消失
+        keepalive_start = time.time()
+        keepalive_deadline = keepalive_start + 5.0  # 保持 5 秒
+        while time.time() < keepalive_deadline:
+            time.sleep(0.5)
+            self._output(f"info string keepalive {int((time.time() - start_time) * 1000)}ms "
+                         f"nodes {total_visits} nps {int(nps)}")
 
 
 # ---------------------------------------------------------------------------
