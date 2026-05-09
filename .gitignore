@@ -15,3 +15,9 @@ data/
 *.pyc
 *.pyo
 .canonical_moves_cache.json
+
+# 临时备份文件
+*.bak
+*.backup
+*.backup2
+*.messy_backup
