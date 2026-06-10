@@ -520,17 +520,7 @@ class SelfPlayGame:
         # 原始样本: 偶数 i → 白方走棋；奇数 i → 黑方走棋
         # 镜像样本: 偶数 i → 黑方走棋；奇数 i → 白方走棋（互换）
         game_ended_naturally = is_over
-        self.values = []
-        for i in range(len(self.states)):
-            is_white_to_move = (i % 2 == 0) if not self.mirror_flags[i] else (i % 2 != 0)
-            if game_ended_naturally:
-                # game_result 是白方视角，需转换为当前走棋方视角
-                val = game_result
-                value = val if is_white_to_move else -val
-            else:
-                # mcts_equilibrium[i] 已经是当前走棋方视角，无需转换
-                value = self.mcts_equilibrium[i]
-            self.values.append(value)
+        self.values = self._assign_values(game_ended_naturally=is_over, game_result=game_result)
 
         for i in range(len(self.states)):
             game_data.append({
@@ -541,6 +531,34 @@ class SelfPlayGame:
             })
 
         return game_data, game_result
+
+    def _assign_values(self, game_ended_naturally: bool, game_result: float) -> List[float]:
+        """
+        为每个样本分配 value 训练目标。
+
+        视角规则（关键）:
+        - step_idx = i // 2（每步 2 个样本：original + mirror）
+        - 原始样本在 step_idx 为偶数时白方走棋、为奇数时黑方走棋
+        - 镜像样本翻转走棋方（白→黑、黑→白）
+
+        训练目标（value head 输出"当前走棋方"视角）:
+        - 自然终局 (game_ended_naturally=True):
+            * game_result 是白方视角 (+1 白赢, -1 黑赢, 0 和棋)
+            * 需转换为当前走棋方视角
+        - 截断游戏 (game_ended_naturally=False):
+            * mcts_equilibrium[i] 已经是当前走棋方视角，直接使用
+        """
+        values = []
+        for i in range(len(self.states)):
+            step_idx = i // 2
+            is_white_to_move = ((step_idx % 2 == 0) != self.mirror_flags[i])
+            if game_ended_naturally:
+                val = game_result
+                value = val if is_white_to_move else -val
+            else:
+                value = self.mcts_equilibrium[i]
+            values.append(value)
+        return values
 
     def _move_to_index(self, move: Move) -> int:
         return move_to_index(move)

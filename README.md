@@ -7,13 +7,13 @@
 ```bash
 # 训练（从 Iteration 1 开始，自动跳过 pretrain）
 cd ~/.openclaw/workspace-coding/chess-mcts-prototype
-PYTHONUNBUFFERED=1 nohup python3 scripts/run_train_iter1.py > logs/training.log 2>&1 &
+PYTHONUNBUFFERED=1 nohup python3 -m entry.main_train --resume > logs/training.log 2>&1 &
 
 # 查看进度
 tail -f logs/training.log
 
-# 运行单元测试
-python3 -m pytest tests/ -v
+# 运行单元测试（test_temperature.py 是独立脚本，需 model_best.pt，跳过）
+PYTHONPATH=. python3 -m pytest tests/ -v --ignore=tests/test_temperature.py
 ```
 
 详细脚本说明见 [docs/SCRIPTS.md](docs/SCRIPTS.md)。
@@ -22,37 +22,38 @@ python3 -m pytest tests/ -v
 
 本项目实现了一个 AlphaZero 风格的自训练系统，包含：
 
-- **斯坦利表示法**（Stanley Notation）：18 通道 8×8 棋盘编码
-- **ResNet 架构**：可配置残差块数（默认 8 个 block，128 通道），约 260 万参数
+- **斯坦利表示法**（Stanley Notation）：19 通道 8×8 棋盘编码（18 Stanley + 1 side-to-move）
+- **ResNet 架构**：可配置残差块数（默认 8 个 block，168 通道），约 438 万参数
 - **PUCT 搜索算法**：蒙特卡洛树搜索，结合神经网络先验
 - **自对弈训练**：多进程并行数据生成 + PyTorch GPU 训练
 - **监督预训练**：支持 Polgar 杀王题、Lichess 残局库等专家数据
+- **置换表（Transposition Table）**：跨搜索路径复用评估结果
 
 ## 技术架构
 
 ### 神经网络架构（AlphaZero 风格 ResNet）
 
 ```
-输入: [batch, 18, 8, 8] 斯坦利表示法
+输入: [batch, 19, 8, 8] 斯坦利表示法（18 平面 + 1 side-to-move）
   ↓
-Conv3x3 (18 → 128) + BN + ReLU
+Conv3x3 (19 → 168) + BN + ReLU
   ↓
 残差块 × 8 (可配置 --blocks):
-  └─ Conv3x3 (128 → 128) + BN + ReLU
-  └─ Conv3x3 (128 → 128) + BN + ReLU
+  └─ Conv3x3 (168 → 168) + BN + ReLU
+  └─ Conv3x3 (168 → 168) + BN + ReLU
   └─ 跳跃连接 (+)
   └─ ReLU
   ↓
 策略头:
-  └─ Conv1x1 (128 → 2) + BN + ReLU
-  └─ 展平 → FC(128 → 1792) → Softmax
+  └─ Conv1x1 (168 → 2) + BN + ReLU
+  └─ 展平 → FC(128 → 2000) → Softmax
   ↓
-价值头:
-  └─ Conv1x1 (128 → 1) + BN + ReLU
-  └─ 展平 → FC(128 → 64) → ReLU
-  └─ FC(64 → 1) → Tanh
+价值头（GAP + MaxPool 双路径，避免单一池化塌缩为常数）:
+  └─ GAP:  AvgPool → FC(168 → 64) → ReLU
+  └─ MaxPool: MaxPool → FC(168 → 64) → ReLU
+  └─ Concat(64+64=128) → FC(128 → 1) → Tanh
   ↓
-输出: policy [batch, 2048], value [batch, 1]
+输出: policy [batch, 2000], value [batch, 1] ∈ [-1, 1]
 ```
 
 ### PUCT 选择公式
@@ -62,24 +63,30 @@ U(s,a) = c_puct * P(s,a) * sqrt(N(s)) / (1 + N(s,a))
 score = Q(s,a) + U(s,a)
 ```
 
-### 斯坦利表示法（18 通道）
+根节点额外叠加 Dirichlet 噪声（α=0.3, ε=0.25）打破自对弈对称性。
+
+### 斯坦利表示法（19 通道）
 
 | 平面 | 内容 |
 |------|------|
 | 0-5 | 白方 兵/马/象/车/后/王 |
 | 6-11 | 黑方 兵/马/象/车/后/王 |
-| 12 | 所有棋子 |
-| 13-16 | 易位权利 WK/WQ/BK/BQ |
-| 17 | 吃过路兵 |
+| 12 | 所有棋子（任一方） |
+| 13-16 | 易位权利 WK / WQ / BK / BQ |
+| 17 | 吃过路兵目标格 |
+| 18 | 当前走棋方（白=1, 黑=0） |
 
-### 着法编码（2048 维）
+### 着法编码（2000 维 canonical 字典）
 
-| 范围 | 着法类型 |
-|------|---------|
-| 0-1791 | 普通着法 (`from_sq × 64 + to_sq`) |
-| 1792-1983 | 非后升变（骑士/象/车） |
-| 1984-1991 | 吃过路兵（按目标列） |
-| 1992-2047 | 未使用 |
+| 类型 | 数量 | 说明 |
+|------|------|------|
+| 普通着法 | 1792 | `from_sq × 64 + to_sq` 形式（实际采样的合法组合） |
+| 吃过路兵 | 28 | 按 from × to 编码，extra = -1 标识 |
+| 升变 | 176 | 兵升变到后/车/象/马（extra = 2/3/4/5） |
+| 王车易位 | 4 | WK / WQ / BK / BQ（extra = 字符串） |
+| **合计** | **2000** | 从 10000 局随机对局采样（seed=42），缓存到 `.canonical_moves_cache.json` |
+
+非法着法 `move_to_index()` 返回 `-1`。
 
 ### 终局判定
 
@@ -92,36 +99,37 @@ score = Q(s,a) + U(s,a)
 
 | 文件 | 用途 |
 |------|------|
-| `chess_types.py` | 棋盘类型定义（Piece/BoardState/Move）、FEN 解析、着法生成 |
-| `game_state.py` | 游戏状态封装（终局判定、重复检测、镜像翻转）、`GameState` 类 |
-| `move_encoding.py` | 着法 ↔ 索引双向映射（支持升变、吃过路兵、王车易位） |
-| `network_pytorch.py` | PyTorch ResNet 网络（训练 + UCI 引擎推理用） |
-| `network.py` | 简化 NumPy 全连接网络（仅用于 `main.py` 推理演示） |
-| `mcts.py` | 蒙特卡洛树搜索（PUCT 选点、批量推理） |
-| `self_play.py` | 自对弈数据生成（单进程版，`SelfPlayGame` 类） |
-| `self_play_parallel.py` | 多进程并行自对弈（基于 `self_play.py`，worker 进程模型） |
-| `trainer.py` | 训练器（`Trainer` 类、`train()` 主循环、监督预训练） |
-| `pretrain_data.py` | 预训练数据加载（Polgar 习题集、Lichess、残局库） |
-| `main.py` | 推理入口（给定 FEN，用 MCTS 搜索最佳着法） |
-| `main_train.py` | 训练主入口（整合自对弈 + 训练 + 检查点保存） |
-| `uci_engine.py` | UCI 引擎接口（支持 python-chess 兼容 GUI，如 Nibbler） |
-| `uci_server.py` | UCI 远程桥接服务器（HTTP/WebSocket，供 iOS 等远程客户端连接） |
+| `src/chess_types.py` | 棋盘类型定义（Piece/BoardState/Move）、FEN 解析、着法生成 |
+| `src/game_state.py` | 游戏状态封装（终局判定、重复检测、镜像翻转）、`GameState` 类 |
+| `src/move_encoding.py` | 着法 ↔ 索引双向映射（支持升变、吃过路兵、王车易位）；维护 2000 canonical moves 缓存 |
+| `src/network_pytorch.py` | PyTorch ResNet 网络（训练 + UCI 引擎推理用） |
+| `src/network.py` | 简化 NumPy 全连接网络（仅用于 `main.py` 推理演示） |
+| `src/mcts.py` | UCI 引擎版 MCTS（独立实现，使用 PUCT_C1=1.5 + PUCT_C2=19652） |
+| `src/self_play.py` | 自对弈数据生成（两阶段批量 MCTS）+ 多进程并行（`generate_parallel_games`） |
+| `src/transposition_table.py` | 置换表（开放寻址 + 线性探测，避免重复评估相同局面） |
+| `src/trainer.py` | 训练器（`Trainer` 类、`train()` 主循环、监督预训练、学习率调度） |
+| `src/pretrain_data.py` | 预训练数据加载（Polgar 习题集、Lichess、残局库） |
+| `src/uci_engine.py` | UCI 引擎接口（stdio/TCP 服务器模式） |
+| `src/uci_server.py` | UCI 远程桥接服务器（HTTP/WebSocket，供 iOS 等远程客户端连接） |
+| `entry/main.py` | 推理入口（给定 FEN，用 MCTS 搜索最佳着法） |
+| `entry/main_train.py` | 训练主入口（整合自对弈 + 训练 + 检查点保存） |
+| `bridge/` | Windows Nibbler 桥接工具（C# 源码 + build 脚本 + uci_bridge_nibbler.py） |
 
 ## 训练参数
 
-### 主训练参数（`main_train.py`）
+### 主训练参数（`python -m entry.main_train`）
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--iterations` | 100 | 训练迭代次数 |
 | `--games` | 100 | 每次迭代自对弈局数 |
-| `--sims` | 200 | 每步 MCTS 模拟次数 |
+| `--sims` | 800 | 每步 MCTS 模拟次数（AlphaZero 原版值） |
 | `--max-moves` | 400 | 每局最大步数 |
-| `--batch-size` | 256 | 训练批量大小 |
-| `--lr` | 0.001 | 学习率 |
-| `--workers` | 8 | 并行 self-play worker 数量（0=禁用，使用串行） |
+| `--batch-size` | 512 | 训练批量大小 |
+| `--lr` | 0.001 | 学习率（Adam） |
+| `--workers` | 16 | 并行 self-play worker 数量（0=禁用，使用串行） |
 | `--blocks` | 8 | 残差块数量 |
-| `--channels` | 128 | 通道数 |
+| `--channels` | 168 | 通道数 |
 | `--pretrain` | False | 是否启用监督预训练 |
 | `--pretrain-data` | `data/polgar_puzzles.json` | 预训练数据路径或 URL |
 | `--pretrain-epochs` | 5 | 预训练轮数 |
@@ -134,32 +142,58 @@ score = Q(s,a) + U(s,a)
 | `--verbose` | False | 打印详细信息 |
 | `--model-dir` | `models/` | 模型保存目录 |
 
+### 学习率调度
+
+`trainer.py` 实现 **warmup + cosine annealing**：
+- 前 3 个 epoch：LR 线性从 0 升至 `lr`（warmup）
+- 之后：按余弦曲线从 `lr` 衰减到接近 0
+
 ## 目录结构
 
 ```
 chess-mcts-prototype/
-├── chess_types.py          # 棋盘类型、着法、FEN 解析
-├── game_state.py           # 游戏状态（终局、镜像翻转）
-├── move_encoding.py        # 着法编码（2048 维）
-├── network_pytorch.py      # PyTorch ResNet（训练 + UCI 推理）
-├── network.py              # NumPy 简化网络（推理演示用）
-├── mcts.py                 # MCTS / PUCT 搜索
-├── self_play.py            # 自对弈数据生成（串行）
-├── self_play_parallel.py   # 多进程并行自对弈
-├── trainer.py              # 训练器
-├── pretrain_data.py        # 预训练数据加载
-├── main.py                 # 推理入口（MCTS 搜索）
-├── main_train.py           # 训练主入口
-├── uci_engine.py           # UCI 引擎接口（stdio/TCP 服务器模式）
-├── uci_server.py           # UCI HTTP/WebSocket 远程桥接服务器
-├── requirements.txt         # Python 依赖
-├── models/                 # 模型权重（.pt 文件）
-│   ├── model_best.pt       # 最佳模型（loss 最低）
-│   ├── model_latest.pt     # 最新模型
-│   ├── model_pretrain.pt   # 预训练模型
-│   └── model_iter_*.pt     # 每轮检查点
-├── data/                   # 预训练数据（可选）
-│   └── polgar_puzzles.json # Polgar 4462 杀王习题集
+├── src/                       # 核心源代码
+│   ├── chess_types.py         # 棋盘类型、着法、FEN 解析
+│   ├── game_state.py          # 游戏状态（终局、镜像翻转）
+│   ├── move_encoding.py       # 着法编码（2000 canonical moves）
+│   ├── network_pytorch.py     # PyTorch ResNet（训练 + UCI 推理）
+│   ├── network.py             # NumPy 简化网络（推理演示用）
+│   ├── mcts.py                # UCI 引擎版 MCTS（独立实现）
+│   ├── self_play.py           # 自对弈数据生成 + 多进程并行
+│   ├── transposition_table.py # 置换表
+│   ├── trainer.py             # 训练器（含学习率调度）
+│   ├── pretrain_data.py       # 预训练数据加载
+│   ├── uci_engine.py          # UCI 引擎接口
+│   ├── uci_server.py          # UCI 远程桥接服务器
+│   └── requirements.txt       # Python 依赖
+├── entry/                     # 入口脚本
+│   ├── main.py                # 推理入口（MCTS 搜索）
+│   └── main_train.py          # 训练主入口
+├── bridge/                    # Windows Nibbler 桥接
+│   ├── uci_bridge.cs          # C# 桥接源码
+│   ├── tcp_bridge_nibbler.py  # Python 版桥接
+│   ├── build.ps1 / build.bat  # Windows 编译脚本
+│   └── bridge.cfg             # 桥接配置
+├── tests/                     # 单元测试
+│   ├── test_color_alternation.py
+│   ├── test_mirror_augmentation.py
+│   ├── test_uci_wdl_output.py
+│   ├── test_value_perspective.py
+│   ├── test_wdl_labels.py
+│   └── test_temperature.py    # 独立诊断脚本（需 model_best.pt）
+├── models/                    # 模型权重（.pt 文件，已 gitignore）
+│   ├── model_best.pt          # 最佳模型（loss 最低）
+│   ├── model_latest.pt        # 最新模型
+│   ├── model_pretrain.pt      # 预训练模型
+│   └── model_iter_*.pt        # 每轮检查点
+├── data/                      # 预训练数据（已 gitignore）
+│   ├── polgar_puzzles.json    # Polgar 4462 杀王习题集
+│   ├── lichess_db_puzzle.csv.zst
+│   └── syzygy/                # Syzygy 残局库（可选）
+├── logs/                      # 训练输出（已 gitignore）
+├── docs/                      # 详细文档
+├── venv/                      # Python 虚拟环境（已 gitignore）
+├── .canonical_moves_cache.json  # canonical moves 缓存（已 gitignore）
 └── README.md
 ```
 
@@ -171,35 +205,34 @@ chess-mcts-prototype/
 cd chess-mcts-prototype
 python3 -m venv venv
 source venv/bin/activate
-pip install torch numpy python-chess
-# 或
-pip install -r requirements.txt
+pip install -r src/requirements.txt
+# 或手动：pip install torch numpy python-chess pytest
 ```
 
 ### 2. 测试模式（验证流程）
 
 ```bash
-python main_train.py --test
+python -m entry.main_train --test --sims 50 --workers 4
 ```
 
 ### 3. 监督预训练 + 自对弈训练
 
 ```bash
 # 用 Polgar 杀王习题集预训练，再自对弈训练
-python main_train.py --pretrain --pretrain-epochs 5
+python -m entry.main_train --pretrain --pretrain-epochs 5
 ```
 
 ### 4. 仅自对弈训练
 
 ```bash
-# 默认参数（100 迭代，100 局/迭代，200 MCTS 模拟，8 workers）
-python main_train.py
+# 默认参数（100 迭代，100 局/迭代，800 MCTS 模拟，16 workers）
+python -m entry.main_train
 
 # 自定义参数
-python main_train.py --iterations 200 --games 50 --sims 100 --batch-size 128
+python -m entry.main_train --iterations 200 --games 50 --sims 400 --batch-size 256
 
 # 从检查点恢复
-python main_train.py --resume
+python -m entry.main_train --resume
 ```
 
 ### 5. 查看模型
@@ -219,33 +252,33 @@ ChessMCTS 支持标准 UCI 协议，可以与任何 UCI 兼容的国际象棋 GU
 
 ```bash
 # 基本用法
-python3 uci_engine.py --model models/model_latest.pt
+python3 src/uci_engine.py --model models/model_latest.pt
 
 # 自定义模拟次数
-python3 uci_engine.py --model models/model_latest.pt --sims 400
+python3 src/uci_engine.py --model models/model_latest.pt --sims 400
 
 # 指定设备
-python3 uci_engine.py --model models/model_latest.pt --device cpu
+python3 src/uci_engine.py --model models/model_latest.pt --device cpu
 ```
 
 ### 启动引擎（TCP 服务器模式）
 
 ```bash
 # 监听 9876 端口
-python3 uci_engine.py --model models/model_latest.pt --server --port 9876
+python3 src/uci_engine.py --model models/model_latest.pt --server --port 9876
 
 # 监听所有网卡（供远程连接）
-python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
+python3 src/uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
 ```
 
 ### 启动远程桥接服务器（HTTP/WebSocket）
 
 ```bash
 # 服务器自动启动引擎子进程，提供 HTTP API 和 WebSocket 接口
-python3 uci_server.py --model models/model_latest.pt --port 8080
+python3 src/uci_server.py --model models/model_latest.pt --port 8080
 
 # 自定义 MCTS 模拟次数
-python3 uci_server.py --model models/model_latest.pt --engine-sims 400 --port 8080
+python3 src/uci_server.py --model models/model_latest.pt --engine-sims 400 --port 8080
 ```
 
 服务启动后可访问 `http://localhost:8080/` 查看 API 文档。
@@ -255,7 +288,7 @@ python3 uci_server.py --model models/model_latest.pt --engine-sims 400 --port 80
 ```bash
 # 测试 UCI 协议
 echo -e "uci\nisready\nposition startpos moves e2e4\ngo depth 5\nquit" \
-  | python3 uci_engine.py --model models/model_latest.pt
+  | python3 src/uci_engine.py --model models/model_latest.pt
 ```
 
 在 UCI GUI 中支持的命令：
@@ -273,7 +306,7 @@ echo -e "uci\nisready\nposition startpos moves e2e4\ngo depth 5\nquit" \
 1. 确保 Mac/PC 与 iOS 设备在同一局域网
 2. 在 Mac/PC 上启动引擎：
    ```bash
-   python3 uci_engine.py --model models/model_latest.pt --server --port 9876
+   python3 src/uci_engine.py --model models/model_latest.pt --server --port 9876
    ```
 3. 在 Nibbler 中：Settings → Engines → Add Engine → TCP 引擎
    - 地址：`<Mac的IP地址>:9876`
@@ -282,15 +315,13 @@ echo -e "uci\nisready\nposition startpos moves e2e4\ngo depth 5\nquit" \
 **远程连接（SSH 隧道）**：
 1. 在 Mac/PC 上启动引擎（localhost）：
    ```bash
-   python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 127.0.0.1
+   python3 src/uci_engine.py --model models/model_latest.pt --server --port 9876 --host 127.0.0.1
    ```
 2. 在 iOS 设备上建立 SSH 隧道：
    ```bash
    ssh -L 9876:localhost:9876 user@<Mac的IP地址>
    ```
 3. 在 Nibbler 中连接 `localhost:9876`
-
-**HTTP 远程桥接**：
 
 ---
 
@@ -314,7 +345,7 @@ Windows 版 Nibbler 只能选择本地 `.exe` 文件作为引擎，无法直接�
 2. **在 WSL 中启动引擎 TCP 服务器**：
    ```bash
    cd ~/chess-mcts-prototype
-   python3 uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
+   python3 src/uci_engine.py --model models/model_latest.pt --server --port 9876 --host 0.0.0.0
    ```
 
 #### 编译 bridge（Windows PowerShell）
@@ -372,7 +403,7 @@ uci_bridge.exe 172.17.173.208 9876
 **HTTP 远程桥接**：
 1. 启动桥接服务器：
    ```bash
-   python3 uci_server.py --model models/model_latest.pt --port 8080 --host 0.0.0.0
+   python3 src/uci_server.py --model models/model_latest.pt --port 8080 --host 0.0.0.0
    ```
 2. 通过 WebSocket 连接 `ws://<服务器IP>:8080/ws`
 
@@ -380,13 +411,13 @@ uci_bridge.exe 172.17.173.208 9876
 
 ```bash
 # 使用 PyTorch 模型（推荐）
-python3 main.py --model models/model_latest.pt --sims 400
+python3 entry/main.py --model models/model_latest.pt --sims 400
 
 # 使用 NumPy 网络（默认）
-python3 main.py --sims 100
+python3 entry/main.py --sims 100
 
 # 特定局面
-python3 main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+python3 entry/main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
 ```
 
 ---
@@ -398,10 +429,10 @@ python3 main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
 | 维度 | lc0 | 本原型 |
 |------|-----|--------|
 | 训练数据 | 数亿局自对弈 | 数百~数千局 |
-| 网络规模 | ~90M 参数（20 block × 512 通道） | ~2.6M 参数（8 block × 128 通道） |
+| 网络规模 | ~90M 参数（20 block × 512 通道） | ~4.38M 参数（8 block × 168 通道） |
 | 训练硬件 | 数百张 GPU/TPU | 单张 GPU |
-| 搜索算法 | LZ0 增强 PUCT + 动态温度 | 标准 PUCT |
-| 特征工程 | 大量手工特征 + 最新论文改进 | 斯坦利表示法（基本版） |
+| 搜索算法 | LZ0 增强 PUCT + 动态温度 | 标准 PUCT（self-play） / PUCT_C1+PUCT_C2（UCI 引擎） |
+| 特征工程 | 大量手工特征 + 最新论文改进 | 斯坦利表示法 + side-to-move（19 通道） |
 | 残局库 | Syzygy 残局库（7 子以内） | 无（仅基本终局判定） |
 | 强化学习 | 成熟的自对弈 + 对抗训练 | 简单迭代循环 |
 | **ELO 评级** | ~3300+（顶级开源引擎） | 约 800-1200（入门水平） |
@@ -412,23 +443,29 @@ python3 main.py "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
 
 ⚠️ **这是一个原型系统，存在以下已知局限：**
 
-1. **棋力有限**：网络规模小（2.6M 参数）、训练数据少，棋力约 800-1200 ELO，远低于 lc0（3300+）
-2. **无升变着法编码**：当前 `network.py`（NumPy 推理版）未包含升变编码，与 `network_pytorch.py` 不一致
-3. **无置换表**：相同局面在不同搜索路径下会重复搜索，无法复用
-4. **无搜索深度限制**：MCTS 不限制搜索深度，可能在某些局面产生超长搜索
-5. **过拟合风险**：小规模网络 + 少量数据容易过拟合，需要更多迭代和数据
-6. **数据增强单一**：仅使用镜像翻转，未使用其他增强策略（如随机噪声）
-7. **CPU-GPU 调度**：并行自对弈为 CPU-bound，多 worker 时 GPU 可能空闲等待
-8. **无学习率调度策略**：当前使用固定步长调度，不够精细
-9. **无早停策略**：训练迭代次数需要手动指定，可能需要多次试验
+1. **棋力有限**：网络规模小（4.38M 参数）、训练数据少，棋力约 800-1200 ELO，远低于 lc0（3300+）
+2. **无升变着法编码**：`network.py`（NumPy 推理版）未包含升变编码，与 `network_pytorch.py` 不一致
+3. **无搜索深度限制**：MCTS 不限制搜索深度，可能在某些局面产生超长搜索
+4. **过拟合风险**：小规模网络 + 少量数据容易过拟合，需要更多迭代和数据
+5. **数据增强单一**：仅使用镜像翻转，未使用其他增强策略（如随机噪声）
+6. **CPU-GPU 调度**：并行自对弈为 CPU-bound，多 worker 时 GPU 可能空闲等待
+7. **无对抗训练**：当前仅与"自己"对弈，未与历史最佳模型对弈
+8. **early stopping / 模型选择策略粗糙**：仅按 `best_loss` 选择，缺少与历史模型的盲测对比
+
+### 已实现（不属于局限）
+
+✅ 置换表（`transposition_table.py`）— 跨搜索路径复用 Zobrist 哈希命中的评估  
+✅ 学习率调度（warmup + cosine annealing，trainer.py 内置 LambdaLR）  
+✅ 多进程并行自对弈（`generate_parallel_games`，spawn 进程池 + imap_unordered）  
+✅ 截断游戏 value 估计（MCTS equilibrium value，避免 0% 白胜的 value 视角 bug）  
+✅ 价值头双路径设计（GAP + MaxPool 避免塌缩为常数）  
+✅ 数据镜像增强（`data_augmentation=True` 默认启用）
 
 ## 扩展方向
 
-- 添加置换表（Transposition Table）避免重复搜索
-- 支持分布式自对弈（多机多 GPU）
 - 实现 LZ0 增强 PUCT（动态温度、探索奖励）
-- 添加升变着法编码到 `network.py` 推理版
 - 集成 Syzygy 残局库提升残局质量
-- 实现真正的 Zobrist 哈希加速局面比较
 - 添加对抗训练（与历史最佳模型对弈）
-- 学习率余弦退火或 OneCycleLR 调度
+- 分布式自对弈（多机多 GPU）
+- OneCycleLR / 自适应学习率调度
+- 完善 NumPy 网络（`network.py`）的升变着法编码

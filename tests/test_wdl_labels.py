@@ -40,7 +40,14 @@ from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
 
 def _build_wdl_values(num_steps: int, game_result: float, data_augmentation: bool) -> list:
     """
-    直接复刻 SelfPlayGame.play() 的 WDL 标签分配逻辑。
+    直接复刻 SelfPlayGame._assign_values() 的 WDL 标签分配逻辑。
+
+    正确数学关系（4/3 修复后）：
+    - 原始样本 (mirror=False):
+        * step_idx 偶数（白走）→ game_result（白方视角）
+        * step_idx 奇数（黑走）→ -game_result（黑方视角，需翻转为白方视角的反面）
+    - 镜像样本 (mirror=True): value = -原始样本的 value
+        （镜像翻转走棋方，所以原白赢=现黑输）
 
     Args:
         num_steps: 步数（每步含原始样本，data_augmentation=True 时额外加镜像样本）
@@ -50,27 +57,26 @@ def _build_wdl_values(num_steps: int, game_result: float, data_augmentation: boo
     Returns:
         values 列表，长度为 num_steps * (2 if augmentation else 1)
     """
-    # 复刻 SelfPlayGame 的数据结构
-    states = [np.zeros((19, 8, 8), dtype=np.float32) for _ in range(num_steps * (2 if data_augmentation else 1))]
+    n = num_steps * (2 if data_augmentation else 1)
     mirror_flags = []
-    values = [0.0] * len(states)
+    values = [0.0] * n
 
     # 填充 mirror_flags（复刻 play() 的逻辑）
-    step_idx = 0
-    for i in range(len(states)):
+    for i in range(n):
         is_mirror = (i % 2 == 1) if data_augmentation else False
         mirror_flags.append(is_mirror)
 
-    # 分配 values（复刻 play() 末尾的逻辑）
+    # 分配 values（复刻 _assign_values() 的正确逻辑）
     step_idx = 0
-    for i in range(len(states)):
+    for i in range(n):
         if mirror_flags[i]:
-            values[i] = -game_result
+            # 镜像 = -原始
+            values[i] = -values[i - 1]
         else:
             if step_idx % 2 == 0:
-                values[i] = game_result
+                values[i] = game_result  # 白走
             else:
-                values[i] = -game_result
+                values[i] = -game_result  # 黑走
             step_idx += 1
 
     return values, mirror_flags
@@ -81,10 +87,10 @@ class TestWDLLabels:
 
     def test_white_win_value_pattern(self):
         """
-        白胜（game_result=+1）的 value 模式：
+        白胜（game_result=+1）的 value 模式（4/3 修复后）：
         - 原始样本（偶数步白走）→ +1
         - 原始样本（奇数步黑走）→ -1
-        - 镜像样本 → -1
+        - 镜像样本 → -原始样本的 value（翻转走棋方）
         """
         values, mirrors = _build_wdl_values(
             num_steps=3,
@@ -92,14 +98,14 @@ class TestWDLLabels:
             data_augmentation=True
         )
 
-        # 期望序列（mirror_flags 交替）:
+        # 期望序列（mirror_flags 交替, mirror = -original）:
         # i=0: mirror=F, step0白走 → +1
-        # i=1: mirror=T → -1
+        # i=1: mirror=T, 白走镜像后=黑走 → -1
         # i=2: mirror=F, step1黑走 → -1
-        # i=3: mirror=T → -1
+        # i=3: mirror=T, 黑走镜像后=白走 → +1 (关键修复点)
         # i=4: mirror=F, step2白走 → +1
         # i=5: mirror=T → -1
-        expected = [1.0, -1.0, -1.0, -1.0, 1.0, -1.0]
+        expected = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
         assert values == expected, f"White win: expected {expected}, got {values}"
 
         # 验证 mirror_flags 交替模式
@@ -107,10 +113,10 @@ class TestWDLLabels:
 
     def test_black_win_value_pattern(self):
         """
-        黑胜（game_result=-1）的 value 模式：
+        黑胜（game_result=-1）的 value 模式（4/3 修复后）：
         - 原始样本（偶数步白走）→ -1
         - 原始样本（奇数步黑走）→ +1
-        - 镜像样本 → +1
+        - 镜像样本 → -原始样本的 value
         """
         values, mirrors = _build_wdl_values(
             num_steps=3,
@@ -118,7 +124,13 @@ class TestWDLLabels:
             data_augmentation=True
         )
 
-        expected = [-1.0, 1.0, 1.0, 1.0, -1.0, 1.0]
+        # i=0: mirror=F, 白走 → -1
+        # i=1: mirror=T → +1 (镜像反转)
+        # i=2: mirror=F, 黑走 → +1
+        # i=3: mirror=T → -1 (镜像反转, 关键修复点)
+        # i=4: mirror=F, 白走 → -1
+        # i=5: mirror=T → +1
+        expected = [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0]
         assert values == expected, f"Black win: expected {expected}, got {values}"
 
     def test_draw_value_pattern(self):
@@ -155,7 +167,8 @@ class TestWDLLabels:
 
     def test_mirror_breaks_step_parity_dependency(self):
         """
-        验证镜像样本的 value 与 step_idx 无关，始终为 -game_result。
+        验证镜像样本的 value 与 step_idx 无关——仅与"对应原始样本的 value"有关。
+        镜像 = -原始（同一步），所以镜像是 (-game_result) 或 (+game_result)，取决于 step_idx。
         这保证了 WDL 标签在镜像后保持数学一致性。
         """
         # game_result=+1 白胜 case
@@ -165,12 +178,12 @@ class TestWDLLabels:
             data_augmentation=True
         )
 
-        # 所有镜像样本（mirrors[i]=True）的 value 都应该是 -1.0
+        # 镜像样本的 value = -对应的原始样本
         for i, (v, m) in enumerate(zip(values, mirrors)):
             if m:
-                assert v == -1.0, (
-                    f"Mirror sample {i}: expected -1.0, got {v} "
-                    f"(mirror value should always be -game_result)"
+                orig_v = values[i - 1]
+                assert v == -orig_v, (
+                    f"Mirror sample {i}: expected {-orig_v} (-original), got {v}"
                 )
 
         # game_result=-1 黑胜 case
@@ -182,8 +195,9 @@ class TestWDLLabels:
 
         for i, (v, m) in enumerate(zip(values2, mirrors2)):
             if m:
-                assert v == 1.0, (
-                    f"Mirror sample {i} (black win): expected +1.0, got {v}"
+                orig_v = values2[i - 1]
+                assert v == -orig_v, (
+                    f"Mirror sample {i} (black win): expected {-orig_v} (-original), got {v}"
                 )
 
     def test_end_to_end_with_real_game(self):
@@ -248,12 +262,10 @@ class TestWDLLabels:
 
     def test_value_symmetry_property(self):
         """
-        验证数学性质：
-        - 镜像样本的 value 始终是 -game_result（与 step_idx 无关）
-        - 当原始样本是白走时（step_idx偶），mirror_value = -original_value
-        - 当原始样本是黑走时（step_idx奇），original_value = mirror_value = -game_result
-
-        原因：镜像翻转了走棋方和棋盘，所以原白赢=现黑输
+        验证数学性质（4/3 修复后）：
+        - 镜像样本的 value = -对应的原始样本的 value（镜像翻转走棋方）
+        - 白走时（step_idx偶）：原始=game_result, 镜像=-game_result
+        - 黑走时（step_idx奇）：原始=-game_result, 镜像=+game_result
         """
         for game_result in [1.0, -1.0, 0.0]:
             values, mirrors = _build_wdl_values(
@@ -262,30 +274,30 @@ class TestWDLLabels:
                 data_augmentation=True
             )
 
-            # 验证：所有镜像样本的 value = -game_result
+            # 验证：所有镜像样本的 value = -对应的原始样本
             for step in range(4):
-                mirr_idx = step * 2 + 1  # 镜像样本
-                assert values[mirr_idx] == -game_result, (
+                mirr_idx = step * 2 + 1
+                orig_idx = step * 2
+                assert values[mirr_idx] == -values[orig_idx], (
                     f"Step {step}, game_result={game_result}: "
-                    f"mirror value should be {-game_result}, "
+                    f"mirror value should be -original ({values[orig_idx]}), "
                     f"got {values[mirr_idx]}"
                 )
 
-            # 验证：原始样本白走时（step_idx偶），mirror = -original
-            # step 0: 原始=game_result, 镜像=-game_result → 满足
-            assert values[1] == -values[0], (
-                f"Step 0: mirror ({-game_result}) should be -original ({game_result})"
+            # 验证：原始样本白走时（step_idx偶）= game_result
+            assert values[0] == game_result, (
+                f"Step 0 (white): expected {game_result}, got {values[0]}"
+            )
+            assert values[4] == game_result, (
+                f"Step 2 (white): expected {game_result}, got {values[4]}"
             )
 
-            # step 2: 原始=game_result（白走）, 镜像=-game_result → 满足
-            assert values[5] == -values[4], (
-                f"Step 2: mirror should be -original"
+            # 验证：原始样本黑走时（step_idx奇）= -game_result
+            assert values[2] == -game_result, (
+                f"Step 1 (black): expected {-game_result}, got {values[2]}"
             )
-
-            # 验证：原始样本黑走时（step_idx奇），original = -game_result
-            # step 1: 原始=-game_result（黑走）, 镜像=-game_result → original = mirror
-            assert values[2] == values[3], (
-                f"Step 1: original (black to move) = mirror = {-game_result}"
+            assert values[6] == -game_result, (
+                f"Step 3 (black): expected {-game_result}, got {values[6]}"
             )
 
     def test_game_result_zero_means_all_zero(self):
@@ -307,9 +319,8 @@ class TestWDLLabels:
 
     def test_step_idx_independence_for_mirror(self):
         """
-        验证镜像样本的 value 与 step_idx 无关，始终为 -game_result。
-
-        这保证了 WDL 标签在镜像后保持数学一致性。
+        验证镜像样本的 value 与 step_idx 无关——仅与"对应原始样本的 value"有关。
+        镜像 = -原始，所以镜像是 (-game_result) 或 (+game_result) 取决于 step_idx 的奇偶。
         """
         # game_result=+1 白胜 case
         values, mirrors = _build_wdl_values(
@@ -318,12 +329,12 @@ class TestWDLLabels:
             data_augmentation=True
         )
 
-        # 所有镜像样本的 value 都应该是 -1.0
+        # 镜像 = -原始
         for i, (v, m) in enumerate(zip(values, mirrors)):
             if m:
-                assert v == -1.0, (
-                    f"Mirror sample {i}: expected -1.0, got {v} "
-                    f"(mirror value should always be -game_result)"
+                orig_v = values[i - 1]
+                assert v == -orig_v, (
+                    f"Mirror sample {i}: expected {-orig_v} (-original), got {v}"
                 )
 
         # game_result=-1 黑胜 case
@@ -335,8 +346,9 @@ class TestWDLLabels:
 
         for i, (v, m) in enumerate(zip(values2, mirrors2)):
             if m:
-                assert v == 1.0, (
-                    f"Mirror sample {i} (black win): expected +1.0, got {v}"
+                orig_v = values2[i - 1]
+                assert v == -orig_v, (
+                    f"Mirror sample {i} (black win): expected {-orig_v} (-original), got {v}"
                 )
 
     def test_wdl_distribution_white_wins(self):

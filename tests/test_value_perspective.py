@@ -72,39 +72,99 @@ class TestValuePerspective:
             f"Mirror value ({mirror_value}) should be -original value ({original_value})"
         )
 
+    def test_assign_values_natural_termination_white_wins(self):
+        """
+        回归测试：直接调用 SelfPlayGame._assign_values() 验证 value 分配
+
+        这是真正的"白盒"测试：直接调 production 代码，不依赖 mock。
+        检验之前的 bug (is_white_to_move 逻辑) 是否被修复。
+
+        场景：3 步（6 样本），自然终局，白胜（game_result=+1）
+        期望：
+            i=0: original, 白走 → +1
+            i=1: mirror,   黑走 → -1
+            i=2: original, 黑走 → -1
+            i=3: mirror,   白走 → +1
+            i=4: original, 白走 → +1
+            i=5: mirror,   黑走 → -1
+        """
+        import numpy as np
+        game = SelfPlayGame.__new__(SelfPlayGame)  # bypass __init__
+        game.states = [np.zeros((19, 8, 8), dtype=np.float32) for _ in range(6)]
+        game.mirror_flags = [False, True, False, True, False, True]
+        game.mcts_equilibrium = [0.0] * 6  # 自然终局路径下不使用
+
+        values = game._assign_values(game_ended_naturally=True, game_result=1.0)
+        assert values == [1.0, -1.0, -1.0, 1.0, 1.0, -1.0], (
+            f"White wins natural termination: expected [+1, -1, -1, +1, +1, -1], got {values}"
+        )
+
+    def test_assign_values_natural_termination_black_wins(self):
+        """
+        回归测试：黑胜（game_result=-1）时的 value 分配
+
+        期望：
+            i=0: original, 白走 → -1
+            i=1: mirror,   黑走 → +1
+            i=2: original, 黑走 → +1
+            i=3: mirror,   白走 → -1
+        """
+        game = SelfPlayGame.__new__(SelfPlayGame)
+        game.states = [np.zeros((19, 8, 8), dtype=np.float32) for _ in range(4)]
+        game.mirror_flags = [False, True, False, True]
+        game.mcts_equilibrium = [0.0] * 4
+
+        values = game._assign_values(game_ended_naturally=True, game_result=-1.0)
+        assert values == [-1.0, 1.0, 1.0, -1.0], (
+            f"Black wins: expected [-1, +1, +1, -1], got {values}"
+        )
+
+    def test_assign_values_truncated_uses_mcts_equilibrium(self):
+        """
+        回归测试：截断游戏时，value 透传 mcts_equilibrium（不翻转）
+
+        验证 4/3 修复（mcts_equilibrium 已经是当前走棋方视角，无需再翻转）
+        """
+        game = SelfPlayGame.__new__(SelfPlayGame)
+        game.states = [np.zeros((19, 8, 8), dtype=np.float32) for _ in range(4)]
+        game.mirror_flags = [False, True, False, True]
+        # mcts_equilibrium 已经是"当前走棋方"视角，直接使用
+        game.mcts_equilibrium = [0.3, -0.5, 0.7, -0.2]
+
+        values = game._assign_values(game_ended_naturally=False, game_result=0.0)
+        assert values == [0.3, -0.5, 0.7, -0.2], (
+            f"Truncated: expected mcts_equilibrium as-is, got {values}"
+        )
+
+    def test_assign_values_draw_all_zeros(self):
+        """
+        回归测试：和棋时所有样本 value=0（无论是原始还是镜像）
+        """
+        game = SelfPlayGame.__new__(SelfPlayGame)
+        game.states = [np.zeros((19, 8, 8), dtype=np.float32) for _ in range(6)]
+        game.mirror_flags = [False, True, False, True, False, True]
+        game.mcts_equilibrium = [0.0] * 6
+
+        values = game._assign_values(game_ended_naturally=True, game_result=0.0)
+        assert values == [0.0] * 6, f"Draw: all zeros, got {values}"
+
     def test_training_target_consistency_white_wins(self):
         """
         端到端测试：白胜时，验证训练数据的 value 标签符合"当前走棋方视角"
+
+        正确数学关系：mirror_value = -original_value（同一步的镜像样本翻转走棋方）
         """
-        device = torch.device("cpu")
-        net = ChessNet()  # 随机权重，只用于生成数据结构
-
-        game = SelfPlayGame(
-            net=net,
-            device=device,
-            simulations=1,  # 最少模拟
-            max_moves=5,    # 最少步数
-            data_augmentation=True
-        )
-
-        # 修改 game_result 为白胜（+1）
-        # 由于网络是随机的，我们无法控制结果，所以直接检查逻辑
-        # 通过 mock game_data 来验证
-
-        # 模拟白胜时的 value 分配
+        # 模拟白胜时的 value 分配（复刻 _assign_values 的正确逻辑）
         game_result = 1.0
-
-        # 构建模拟数据（复刻 SelfPlayGame.play() 的逻辑）
         num_steps = 3
-        states = [np.zeros((18, 8, 8), dtype=np.float32) for _ in range(num_steps * 2)]
         mirror_flags = []
-        values = [0.0] * len(states)
+        values = [0.0] * (num_steps * 2)
 
         step_idx = 0
-        for i in range(len(states)):
+        for i in range(num_steps * 2):
             if i % 2 == 1:  # 镜像样本
                 mirror_flags.append(True)
-                values[i] = -game_result
+                values[i] = -values[i - 1]  # 镜像 = -原始（翻转走棋方）
             else:  # 原始样本
                 mirror_flags.append(False)
                 if step_idx % 2 == 0:  # 白走
@@ -116,30 +176,36 @@ class TestValuePerspective:
         # 验证
         # step 0 (白走): value=+1
         assert values[0] == 1.0, f"Step 0 (white to move): expected +1, got {values[0]}"
-        # mirror of step 0: value=-1
+        # mirror of step 0 (黑走, white wins): value=-1
         assert values[1] == -1.0, f"Mirror of step 0: expected -1, got {values[1]}"
-        # step 1 (黑走): value=-1
+        # step 1 (黑走, white wins): value=-1
         assert values[2] == -1.0, f"Step 1 (black to move): expected -1, got {values[2]}"
-        # mirror of step 1: value=-1
-        assert values[3] == -1.0, f"Mirror of step 1: expected -1, got {values[3]}"
+        # mirror of step 1 (白走, white wins): value=+1 (关键修复点)
+        assert values[3] == 1.0, f"Mirror of step 1: expected +1, got {values[3]}"
         # step 2 (白走): value=+1
         assert values[4] == 1.0, f"Step 2 (white to move): expected +1, got {values[4]}"
+        # mirror of step 2 (黑走): value=-1
+        assert values[5] == -1.0, f"Mirror of step 2: expected -1, got {values[5]}"
 
     def test_training_target_consistency_black_wins(self):
         """
         端到端测试：黑胜时，验证训练数据的 value 标签
+
+        正确数学关系：mirror_value = -original_value
         """
         game_result = -1.0  # 黑赢
 
         num_steps = 2
-        states = [np.zeros((18, 8, 8), dtype=np.float32) for _ in range(num_steps * 2)]
-        values = [0.0] * len(states)
+        mirror_flags = []
+        values = [0.0] * (num_steps * 2)
 
         step_idx = 0
-        for i in range(len(states)):
+        for i in range(num_steps * 2):
             if i % 2 == 1:  # 镜像样本
-                values[i] = -game_result
+                mirror_flags.append(True)
+                values[i] = -values[i - 1]  # 镜像 = -原始
             else:  # 原始样本
+                mirror_flags.append(False)
                 if step_idx % 2 == 0:  # 白走
                     values[i] = game_result
                 else:  # 黑走
@@ -149,10 +215,12 @@ class TestValuePerspective:
         # 验证
         # step 0 (白走, 黑赢): value=-1
         assert values[0] == -1.0, f"Step 0 (white, black wins): expected -1, got {values[0]}"
-        # mirror of step 0: value=+1 (翻转后当前走棋方=黑赢了)
+        # mirror of step 0 (黑走, 黑赢): value=+1
         assert values[1] == 1.0, f"Mirror of step 0: expected +1, got {values[1]}"
         # step 1 (黑走, 黑赢): value=+1
         assert values[2] == 1.0, f"Step 1 (black, black wins): expected +1, got {values[2]}"
+        # mirror of step 1 (白走, 黑赢): value=-1
+        assert values[3] == -1.0, f"Mirror of step 1: expected -1, got {values[3]}"
 
     def test_value_zero_means_draw(self):
         """
@@ -180,36 +248,38 @@ class TestValuePerspective:
 
     def test_mirror_value_relationship(self):
         """
-        验证数学关系：
-        - 镜像样本的 value 始终是 -game_result（与 step_idx 无关）
-        - 原始样本的 value：偶数步=game_result，奇数步=-game_result
-        
-        原因：镜像翻转了棋盘和走棋方，所以原白赢=现黑输
+        验证数学关系（关键修正）：
+        - 镜像样本的 value = -原始样本的 value（同一步的镜像翻转走棋方）
+        - 原始样本的 value：偶数步=game_result（白走），奇数步=-game_result（黑走）
+
+        原因：镜像翻转棋盘和走棋方，所以原白赢=现黑输、原黑赢=现白输
+        （之前错误的"镜像始终是 -game_result"假设忽略了 step_idx 的奇偶）
         """
         for game_result in [1.0, -1.0, 0.0]:
             num_steps = 2
             values = []
             mirror_flags = []
 
-            step_idx = 0
-            for i in range(num_steps * 2):
-                if i % 2 == 1:
-                    mirror_flags.append(True)
-                    values.append(-game_result)  # 镜像始终是 -game_result
-                else:
-                    mirror_flags.append(False)
-                    if step_idx % 2 == 0:
-                        values.append(game_result)  # 白走
-                    else:
-                        values.append(-game_result)  # 黑走
-                    step_idx += 1
-
-            # 验证所有镜像样本的 value = -game_result
             for step in range(num_steps):
+                # 原始样本
+                mirror_flags.append(False)
+                if step % 2 == 0:  # 白走
+                    orig_v = game_result
+                else:  # 黑走
+                    orig_v = -game_result
+                values.append(orig_v)
+                # 镜像样本（镜像 = -原始）
+                mirror_flags.append(True)
+                values.append(-orig_v)
+
+            # 验证所有镜像样本的 value = -对应的原始样本
+            for step in range(num_steps):
+                orig_idx = step * 2
                 mirr_idx = step * 2 + 1
-                assert values[mirr_idx] == -game_result, (
+                assert values[mirr_idx] == -values[orig_idx], (
                     f"Step {step}: mirror value ({values[mirr_idx]}) "
-                    f"should be -game_result ({-game_result})"
+                    f"should be -original value ({-values[orig_idx]}), "
+                    f"original={values[orig_idx]}"
                 )
 
             # 验证原始样本的关系

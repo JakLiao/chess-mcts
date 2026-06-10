@@ -55,3 +55,37 @@ cd /home/xiaoduo/.openclaw/workspace-coding/chess-mcts-prototype
 source venv/bin/activate
 python -m src.uci_engine --model models/model_iter_3.pt --server --port 9876 2>&1 | tee uci_$(date +%Y%m%d_%H%M%S).log
 ```
+
+## 2026-06-10 今日教训
+
+### 🔴 严重 Bug：镜像增强的 value 视角错位（AlphaZero 经典陷阱）
+- **文件**：`src/self_play.py:525`（已修复）
+- **Bug**：`is_white_to_move = (i % 2 == 0) if not mirror_flags[i] else (i % 2 != 0)`
+  - 用样本索引 `i` 的奇偶 + mirror 标志算 to-move，**没考虑 step_idx 奇偶**
+  - 实际 3/6 判断错：i=1, 2, 5
+- **后果**：5/7 训练 0% 白胜的直接原因。100% 镜像样本（数据增强的 50%）value 标签全错
+- **修复**：
+  ```python
+  step_idx = i // 2
+  is_white_to_move = ((step_idx % 2 == 0) != self.mirror_flags[i])
+  ```
+  同时把分配逻辑抽到 `_assign_values()` 方法便于测试
+- **关键洞察**：数据增强不能改变 to-move 标签。镜像翻转棋盘 = 翻转走棋方（白→黑、黑→白），所以镜像样本的 value = -对应原始样本的 value。**和 step_idx 的奇偶有关**，不是"镜像永远是 -game_result"
+- **为什么测试没抓到**：`test_value_perspective.py` 和 `test_wdl_labels.py` 用 mock 数据自我验证，**从来没真正调过 SelfPlayGame 代码**。bug 写进 mock 里，bug 验证 bug
+- **教训**：
+  1. **mock-based 测试 = 文档，不是回归测试**。必须加至少一个白盒测试（直接调 production 代码）
+  2. **数据增强的视角问题容易掩盖**：和棋时 value=0 翻转还是 0，bug 被和棋掩盖
+  3. **训练异常的诊断**：5/7 那次 0/640 白胜太异常，但当时没人深究"为什么白方 0 胜"。下次遇到统计上不可能的结果，必须立即查数据生成层
+  4. **新加的 4 个回归测试**（`test_assign_values_*`）现在会抓任何回归
+  5. **重构 + 测试一起做**：把 value 分配抽到独立方法后，5 行测试代码就能完整覆盖
+
+### P2 性能教训：max_moves 太短导致测试失真
+- 8 局测试用 max_moves=128：8/8 截断 + 0% 白胜
+- 原因：模型 1 iter 训练后基本是噪声，不会将杀
+- 修正：用 max_moves=400 + 16 局（更接近真实分布）
+- 教训：**冒烟测试的 max_moves 应该用真实训练时的值**（256 或 400），不要随便调小省时间
+
+### 文档维护教训
+- README 写 18 通道、128 通道、2.6M 参数、2048 维——**全是 5 周前的旧值**
+- 真实代码：19 通道、168 通道、4.38M 参数、2000 维
+- 教训：**重要项目每次重大 commit 后都应该 grep 一遍 README 数字 vs 实际代码**
