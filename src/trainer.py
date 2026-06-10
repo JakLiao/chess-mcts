@@ -280,7 +280,7 @@ def train(
     device: torch.device,
     iterations: int = 100,
     games_per_iteration: int = 100,
-    simulations_per_move: int = 200,
+    simulations_per_move: int = 800,
     max_moves_per_game: int = 400,
     lr: float = 0.001,
     batch_size: int = 256,

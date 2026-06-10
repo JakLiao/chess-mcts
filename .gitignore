@@ -21,3 +21,8 @@ data/
 *.backup
 *.backup2
 *.messy_backup
+
+# IDE / 编辑器配置
+.trae/
+.idea/
+.vscode/

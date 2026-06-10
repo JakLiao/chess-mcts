@@ -503,32 +503,33 @@ class SelfPlayGame:
             self.state = self.state.make_move(best_move)
 
         # ============================================================
-        # 分配 value 训练目标（转换为“白方视角”）
+        # 分配 value 训练目标（转换为当前走棋方视角）
         # ============================================================
         # 混合策略: 自然终局用 game_result，截断游戏用 mcts_equilibrium
         #
         # 自然终局 (checkmate/stalemate/三次重复/50步和棋):
-        #   game_result 是 ground truth (+1/-1/0)，直接回溯赋值给所有步骤
-        #   这是 AlphaZero 标准做法，信号最可靠
+        #   game_result 是白方视角 (+1=白赢)，需转换到当前走棋方视角
+        #   白方走棋: value = game_result
+        #   黑方走棋: value = -game_result
         #
         # 截断游戏 (max_moves / best_move=None):
-        #   game_result=0.0 是“假和棋”，实际局面可能一方明显优势
-        #   此时用 MCTS equilibrium value 作为更好的估计
+        #   mcts_equilibrium[i] 已经是当前走棋方视角，直接使用
+        #   白方走棋: value = mcts_equilibrium[i] (白方视角)
+        #   黑方走棋: value = mcts_equilibrium[i] (黑方视角)
         #
         # 原始样本: 偶数 i → 白方走棋；奇数 i → 黑方走棋
         # 镜像样本: 偶数 i → 黑方走棋；奇数 i → 白方走棋（互换）
-        #
-        # 白方走棋: value = val(白方视角)
-        # 黑方走棋: value = -val(翻转至白方视角)
         game_ended_naturally = is_over
         self.values = []
         for i in range(len(self.states)):
             is_white_to_move = (i % 2 == 0) if not self.mirror_flags[i] else (i % 2 != 0)
             if game_ended_naturally:
+                # game_result 是白方视角，需转换为当前走棋方视角
                 val = game_result
+                value = val if is_white_to_move else -val
             else:
-                val = self.mcts_equilibrium[i]
-            value = val if is_white_to_move else -val
+                # mcts_equilibrium[i] 已经是当前走棋方视角，无需转换
+                value = self.mcts_equilibrium[i]
             self.values.append(value)
 
         for i in range(len(self.states)):
