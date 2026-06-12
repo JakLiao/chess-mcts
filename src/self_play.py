@@ -16,12 +16,201 @@ import torch
 import numpy as np
 from typing import List, Tuple, Dict, Optional, Set
 import random
+import threading
+import time as _time
 
 from src.chess_types import BoardState, STARTING_FEN, Move
 from src.game_state import GameState, mirror_board_state, mirror_move
 from src.network_pytorch import ChessNet, board_to_tensor, NUM_MOVES
 from src.move_encoding import move_to_index
 from src.transposition_table import TranspositionTable, TT_EXACT
+
+
+# =============================================================================
+# GPUMonitor — pynvml-based GPU utilization monitor with EMA smoothing
+# =============================================================================
+#
+# Why this exists:
+#   pynvml.nvmlDeviceGetUtilizationRates() samples at the NVIDIA driver level
+#   (approx 1 second resolution). When GPU inference is < 5 ms (e.g. chess
+#   MCTS batched eval), short pulses are missed and the reported utilization
+#   is 0% — a sampling window artifact.
+#
+# Fix:
+#   - Background thread samples pynvml at sample_interval_s (default 100 ms)
+#   - Each sample is folded into an EMA (alpha-blended), smoothing out gaps
+#   - Main thread calls .read() at N-game boundaries to get the current EMA
+#
+# Graceful fallback:
+#   - If pynvml is unavailable (no NVIDIA driver, no GPU, ImportError), the
+#     monitor degrades to a no-op. .available returns False, .read() returns
+#     zeros. No exceptions escape.
+# =============================================================================
+class GPUMonitor:
+    """Lightweight GPU utilization monitor with EMA smoothing.
+
+    Designed to be safely used from the orchestrator process of a multiprocess
+    self-play pipeline. Workers drive GPU inference; the orchestrator polls
+    pynvml at high frequency via a background thread and exposes an EMA view
+    that is robust to < 5 ms inference pulses.
+    """
+
+    def __init__(self, sample_interval_s: float = 0.1, ema_alpha: float = 0.3,
+                 warn_on_unavailable: bool = True, device_index: int = 0):
+        self.sample_interval = sample_interval_s
+        self.alpha = ema_alpha
+        self._device_index = device_index
+        self._available = False
+        self._handle = None
+        self._lock = threading.Lock()
+        self._ema = {
+            'gpu_util': 0.0,
+            'mem_util': 0.0,
+            'mem_used_mb': 0.0,
+            'power_w': 0.0,
+        }
+        self._max = {
+            'gpu_util': 0.0,
+            'mem_util': 0.0,
+            'mem_used_mb': 0.0,
+            'power_w': 0.0,
+        }
+        self._samples = 0
+        self._errors = 0
+        self._running = False
+        self._thread = None
+
+        try:
+            import pynvml  # noqa: F401
+            pynvml.nvmlInit()
+            self._handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+            self._available = True
+        except Exception as e:
+            if warn_on_unavailable:
+                print(f"  [GPUMonitor] pynvml unavailable ({type(e).__name__}: {e}); "
+                      f"GPU monitoring disabled")
+            self._available = False
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    def start(self) -> None:
+        """Start the background sampling thread. No-op if unavailable."""
+        if not self._available or self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True,
+                                        name='GPU-Monitor')
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background sampling thread."""
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def close(self) -> None:
+        """Stop the thread and release pynvml."""
+        self.stop()
+        if self._available:
+            try:
+                import pynvml
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+            self._available = False
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def _sample_loop(self) -> None:
+        import pynvml
+        while self._running:
+            try:
+                util = pynvml.nvmlDeviceGetUtilizationRates(self._handle)
+                mem = pynvml.nvmlDeviceGetMemoryInfo(self._handle)
+                power_w = pynvml.nvmlDeviceGetPowerUsage(self._handle) / 1000.0
+
+                raw = {
+                    'gpu_util': float(util.gpu),
+                    'mem_util': float(util.memory),
+                    'mem_used_mb': float(mem.used) / (1024.0 ** 2),
+                    'power_w': float(power_w),
+                }
+
+                with self._lock:
+                    for k, v in raw.items():
+                        # EMA: alpha * new + (1 - alpha) * old
+                        self._ema[k] = self.alpha * v + (1.0 - self.alpha) * self._ema[k]
+                        if v > self._max[k]:
+                            self._max[k] = v
+                    self._samples += 1
+            except Exception:
+                # Driver hiccup; count and continue
+                with self._lock:
+                    self._errors += 1
+
+            _time.sleep(self.sample_interval)
+
+    def read(self) -> dict:
+        """Read current EMA + max values. Non-blocking, thread-safe."""
+        with self._lock:
+            if not self._available:
+                return {
+                    'available': False,
+                    'ema': {k: 0.0 for k in self._ema},
+                    'max': {k: 0.0 for k in self._max},
+                    'samples': 0,
+                    'errors': 0,
+                }
+            return {
+                'available': True,
+                'ema': dict(self._ema),
+                'max': dict(self._max),
+                'samples': self._samples,
+                'errors': self._errors,
+            }
+
+    # ------------------------------------------------------------------
+    # Test-friendly seam: a synchronous sample+update without spawning a
+    # background thread. Used by tests to drive the EMA deterministically.
+    # ------------------------------------------------------------------
+    def sample_once_sync(self) -> dict:
+        """Sample pynvml once on the calling thread and update the EMA.
+
+        Bypasses the background thread. Returns a dict identical in shape
+        to read(). Useful for unit tests that want to control timing.
+        """
+        if not self._available:
+            return self.read()
+        try:
+            import pynvml
+            util = pynvml.nvmlDeviceGetUtilizationRates(self._handle)
+            mem = pynvml.nvmlDeviceGetMemoryInfo(self._handle)
+            power_w = pynvml.nvmlDeviceGetPowerUsage(self._handle) / 1000.0
+            raw = {
+                'gpu_util': float(util.gpu),
+                'mem_util': float(util.memory),
+                'mem_used_mb': float(mem.used) / (1024.0 ** 2),
+                'power_w': float(power_w),
+            }
+            with self._lock:
+                for k, v in raw.items():
+                    self._ema[k] = self.alpha * v + (1.0 - self.alpha) * self._ema[k]
+                    if v > self._max[k]:
+                        self._max[k] = v
+                self._samples += 1
+        except Exception:
+            with self._lock:
+                self._errors += 1
+        return self.read()
 
 
 # MCTS 超参数
@@ -721,7 +910,11 @@ def generate_parallel_games(
     max_moves: int = 400,
     data_augmentation: bool = True,
     verbose: bool = True,
-    weight_path: Optional[str] = None
+    weight_path: Optional[str] = None,
+    gpu_monitor_every_n: int = 10,
+    gpu_monitor_jsonl_path: Optional[str] = "metrics/gpu_monitor.jsonl",
+    gpu_monitor_sample_interval_s: float = 0.1,
+    gpu_monitor_ema_alpha: float = 0.3,
 ) -> Tuple[List[Dict], Dict]:
     """
     并行生成多局自对弈训练数据
@@ -731,6 +924,7 @@ def generate_parallel_games(
     2. 创建 n_workers 个 worker 进程
     3. 用 imap_unordered 异步收集结果
     4. 所有局完成后汇总数据
+    5. (Optional) 后台采样 GPU 利用率，每 N 局打印一次 + 周期写 jsonl
 
     Args:
         n_games: 总局数
@@ -742,6 +936,10 @@ def generate_parallel_games(
         data_augmentation: 是否做数据增强（镜像）
         verbose: 是否打印进度
         weight_path: 权重文件路径（用于 workers 加载）
+        gpu_monitor_every_n: 每完成 N 局采样/打印/写一次 GPU 指标（默认 10）
+        gpu_monitor_jsonl_path: 周期写入的 jsonl 路径；设为 None/"" 关闭写盘
+        gpu_monitor_sample_interval_s: 后台 pynvml 采样间隔（秒）
+        gpu_monitor_ema_alpha: EMA 平滑系数（越大越敏感）
 
     Returns:
         (all_game_data, stats): 所有游戏数据 + 统计信息
@@ -793,6 +991,25 @@ def generate_parallel_games(
 
     start_time = time.time()
 
+    # ------------------------------------------------------------------
+    # GPU 监控初始化
+    # ------------------------------------------------------------------
+    # 只在 CUDA 设备时启用监控；CPU 设备无意义
+    gpu_monitor = None
+    gpu_log_path = None
+    if device.type == 'cuda':
+        gpu_monitor = GPUMonitor(
+            sample_interval_s=gpu_monitor_sample_interval_s,
+            ema_alpha=gpu_monitor_ema_alpha,
+            warn_on_unavailable=verbose,
+        )
+        if gpu_monitor.available and gpu_monitor_jsonl_path:
+            os.makedirs(os.path.dirname(gpu_monitor_jsonl_path) or '.', exist_ok=True)
+            gpu_log_path = gpu_monitor_jsonl_path
+        gpu_monitor.start()
+    elif verbose:
+        print(f"  [GPUMonitor] Skipped (device={device}, not cuda)")
+
     # WSL2/Linux + CUDA: 必须使用 spawn 避免 CUDA 在 fork 子进程中重新初始化
     try:
         ctx = multiprocessing.get_context('spawn')
@@ -801,41 +1018,81 @@ def generate_parallel_games(
         pool_class = Pool
 
     # 使用 imap_unordered：谁先完成谁先返回，最大化 CPU 利用
-    with pool_class(processes=actual_workers) as pool:
-        # chunksize: 每次给 worker 一大块任务，减少 IPC 开销
-        chunksize = max(1, n_games // (actual_workers * 4))
+    try:
+        with pool_class(processes=actual_workers) as pool:
+            # chunksize: 每次给 worker 一大块任务，减少 IPC 开销
+            chunksize = max(1, n_games // (actual_workers * 4))
 
-        if verbose:
-            print(f"  [Parallel] Starting {n_games} games with {actual_workers} workers "
-                  f"(chunksize={chunksize})...")
+            if verbose:
+                print(f"  [Parallel] Starting {n_games} games with {actual_workers} workers "
+                      f"(chunksize={chunksize})...")
 
-        for i, game_data in enumerate(pool.imap_unordered(run_self_play_game, tasks,
-                                                            chunksize=chunksize)):
-            all_game_data.extend(game_data)
-            stats['total_games'] += 1
-            stats['total_steps'] += len(game_data)
+            import json as _json
 
-            # 从 game_data 最后一个样本推断该局结果
-            # is_game_over() 返回的 value: 白胜=+1, 黑胜=-1, 和棋=0
-            # 这个值是"当前 to_move 方"视角，与具体谁刚走完无关
-            if game_data:
-                last_value = game_data[-1]['value']
-                if last_value > 0:
-                    stats['white_wins'] += 1
-                elif last_value < 0:
-                    stats['black_wins'] += 1
-                else:
-                    stats['draws'] += 1
+            for i, game_data in enumerate(pool.imap_unordered(run_self_play_game, tasks,
+                                                                chunksize=chunksize)):
+                all_game_data.extend(game_data)
+                stats['total_games'] += 1
+                stats['total_steps'] += len(game_data)
 
-            # 进度报告：每完成 10% 或每 2 秒打印一次
-            if verbose and (i + 1) % max(1, n_games // 10) == 0:
-                elapsed = time.time() - start_time
-                rate = (i + 1) / elapsed if elapsed > 0 else 0
-                print(f"  [Parallel] Completed {i + 1}/{n_games} games "
-                      f"({stats['white_wins']}W/{stats['black_wins']}B/{stats['draws']}D) "
-                      f"· {rate:.1f} games/s")
+                # 从 game_data 最后一个样本推断该局结果
+                # is_game_over() 返回的 value: 白胜=+1, 黑胜=-1, 和棋=0
+                # 这个值是"当前 to_move 方"视角，与具体谁刚走完无关
+                if game_data:
+                    last_value = game_data[-1]['value']
+                    if last_value > 0:
+                        stats['white_wins'] += 1
+                    elif last_value < 0:
+                        stats['black_wins'] += 1
+                    else:
+                        stats['draws'] += 1
 
-    elapsed = time.time() - start_time
+                # 进度报告：每完成 10% 或每 2 秒打印一次
+                if verbose and (i + 1) % max(1, n_games // 10) == 0:
+                    elapsed = time.time() - start_time
+                    rate = (i + 1) / elapsed if elapsed > 0 else 0
+                    gpu_str = ""
+                    if gpu_monitor is not None and gpu_monitor.available:
+                        snap = gpu_monitor.read()
+                        ema = snap['ema']
+                        gpu_str = (f" | GPU util={ema['gpu_util']:5.1f}%  "
+                                   f"mem={ema['mem_used_mb']:6.0f}MB  "
+                                   f"power={ema['power_w']:4.0f}W  "
+                                   f"peak={snap['max']['gpu_util']:5.1f}%  "
+                                   f"n_samples={snap['samples']}")
+                    print(f"  [Parallel] Completed {i + 1}/{n_games} games "
+                          f"({stats['white_wins']}W/{stats['black_wins']}B/{stats['draws']}D) "
+                          f"· {rate:.1f} games/s{gpu_str}")
+
+                # GPU 指标周期采样（每 N 局一次）+ 写 jsonl
+                if (gpu_monitor is not None and gpu_monitor.available
+                        and (i + 1) % max(1, gpu_monitor_every_n) == 0):
+                    snap = gpu_monitor.read()
+                    if gpu_log_path is not None:
+                        record = {
+                            'ts': _time.time(),
+                            'games_completed': i + 1,
+                            'games_total': n_games,
+                            'elapsed_s': _time.time() - start_time,
+                            'n_workers': actual_workers,
+                            'simulations': simulations,
+                            'ema': snap['ema'],
+                            'peak': snap['max'],
+                            'samples': snap['samples'],
+                            'errors': snap['errors'],
+                        }
+                        try:
+                            with open(gpu_log_path, 'a') as f:
+                                f.write(_json.dumps(record) + '\n')
+                        except OSError as e:
+                            if verbose:
+                                print(f"  [GPUMonitor] jsonl write failed: {e}")
+    finally:
+        # 无论 pool 是否正常关闭，都要停掉监控线程
+        if gpu_monitor is not None:
+            gpu_monitor.close()
+
+    elapsed = _time.time() - start_time
     if verbose:
         print(f"  [Parallel] All {n_games} games completed in {elapsed:.1f}s "
               f"({n_games / elapsed:.2f} games/sec)")
