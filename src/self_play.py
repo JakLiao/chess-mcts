@@ -217,6 +217,16 @@ class GPUMonitor:
 PUCT_C1 = 1.25  # PUCT 探索常数
 DEFAULT_SIMULATIONS = 128000  # 每次决策的模拟次数（支持深度 30+ 搜索）
 
+# 两阶段批量 MCTS 凑批参数（模块级常量，便于 benchmark 调优时 monkey-patch）
+# 调优日期: 2026-06-12  调优人: 码灵 (subagent)  GPU: RTX 5070 Ti 16GB
+# 调优方法: tests/bench_batch_tuning.py 全网格 5×5×3=75 cells × (1 warmup + 3 runs)
+# 调优结论: mbs=64 (不变) + eth=64→32 在 sims≥6400 提速 1.6-9.4% (TT=True)
+#           对 sims=800 保持中性 (≈0.4% 差异，在测量噪声内)
+#           显存峰值稳定在 81MB (远低于 14GB 上限)
+# 详见 tests/batch_tuning_results.md
+DEFAULT_MAX_BATCH_SIZE = 64  # BatchEvaluator 单次 GPU 推理的 batch 上限
+DEFAULT_EVAL_THRESHOLD = 32  # 收集满 N 个节点就触发一次 GPU 评估
+
 
 class BatchEvaluator:
     """
@@ -360,12 +370,13 @@ class SelfPlayMCTS:
         self.root = MCTSNode(state)
         # Reuse evaluator if already set (allows injection of custom evaluator for testing)
         if self.evaluator is None:
-            self.evaluator = BatchEvaluator(self.net, self.device)
+            self.evaluator = BatchEvaluator(self.net, self.device, max_batch_size=DEFAULT_MAX_BATCH_SIZE)
         self.evaluator.pending_nodes = []
         self.evaluator.expanded_set = set()
 
         # 动态阈值参数：每收集 N 个节点就评估一次
-        EVAL_THRESHOLD = 64
+        # 读取模块级常量（benchmark 可 monkey-patch 来测不同配置）
+        EVAL_THRESHOLD = DEFAULT_EVAL_THRESHOLD
 
         # ============================================================
         # AlphaZero 风格：根部加 Dirichlet 噪声打破自对弈对称性
