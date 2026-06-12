@@ -139,7 +139,8 @@ def run_self_play_mcts(net, device, fen: str, sims: int, seed: Optional[int] = N
         np.random.seed(seed)
         random.seed(seed)
     game_state = GameState(fen)
-    mcts = SelfPlayMCTS(net, device, simulations=sims, use_tt=True)
+    # L1 fix (2026-06-12): 把 seed 传给 SelfPlayMCTS，让内部 self._rng 也被 seed 控制
+    mcts = SelfPlayMCTS(net, device, simulations=sims, use_tt=True, seed=seed)
     best_move, move_probs = mcts.search(game_state, temperature=0.0)
     value = mcts.get_equilibrium_value()
     # Convert best_move to UCI

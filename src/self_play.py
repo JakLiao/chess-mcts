@@ -154,13 +154,17 @@ class SelfPlayMCTS:
     - 优势: GPU batch 从 1-2 节点提升到 30-60 节点
     """
 
-    def __init__(self, net: ChessNet, device: torch.device, simulations: int = DEFAULT_SIMULATIONS, use_tt: bool = True):
+    def __init__(self, net: ChessNet, device: torch.device, simulations: int = DEFAULT_SIMULATIONS, use_tt: bool = True, seed: Optional[int] = None):
         self.net = net
         self.device = device
         self.simulations = simulations
         self.root: Optional[MCTSNode] = None
         self.evaluator: Optional[BatchEvaluator] = None
         self.tt = TranspositionTable(size_mb=256) if use_tt else None
+        # L1 fix (2026-06-12): 用 self.seed 创建独立 RNG 实例，
+        # 避免 np.random.default_rng() 不受 global seed 影响的问题
+        self.seed = seed
+        self._rng = np.random.default_rng(seed=seed)
 
     def search(self, state: GameState, temperature: float = 0.0) -> Tuple[Move, List[Tuple[Move, float]]]:
         """执行 MCTS 搜索（动态阈值批量评估版）"""
@@ -178,8 +182,8 @@ class SelfPlayMCTS:
         # AlphaZero 风格：根部加 Dirichlet 噪声打破自对弈对称性
         # 0.3 * Dirichlet(0.3) 噪声叠加到网络先验上
         # ============================================================
-        import numpy as np
-        np_rng = np.random.default_rng()
+        # L1 fix: 使用 self._rng（受 self.seed 控制）确保可复现
+        np_rng = self._rng
 
         # 先运行一次评估让根节点展开子节点（如果有的话）
         if not self.root.is_expanded():
@@ -375,7 +379,10 @@ class SelfPlayMCTS:
             elif score == best_score:
                 best_moves.append(move)
 
-        return random.choice(best_moves)
+        # L1 fix: 用 self._rng（受 self.seed 控制）打破平局
+        # 用 integers + indexing 避免 numpy.choice 把结果包成 0-d ndarray（dict key 不可哈希）
+        idx = self._rng.integers(0, len(best_moves))
+        return best_moves[idx]
 
     def _get_terminal_value(self, state: GameState) -> float:
         _, result, value = state.is_game_over()
