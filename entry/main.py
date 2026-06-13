@@ -12,12 +12,16 @@
     python -m entry.main                          # 标准开局 + NumPy 网络
     python -m entry.main --model models/model_latest.pt   # PyTorch 模型
     python -m entry.main "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"  # 特定局面
+
+架构说明 (2026-06-12 重构):
+- PyTorch 模式使用 self_play 的两阶段批量 MCTS 架构 (SelfPlayMCTS)
+- 1 棵 MCTS 树 + N 次 simulation，BatchEvaluator 内部动态 64 凑批
+- 零锁竞争、零双重 sims 计算 (旧版的 BatchCollectorNB + 多线程设计有 bug)
 """
 import numpy as np
 import time
 import sys
 import os
-import threading
 
 from src.chess_types import BoardState, STARTING_FEN
 from src.move_encoding import move_to_index
@@ -68,20 +72,25 @@ def run_with_numpy(state: BoardState, fen: str, num_sims: int):
     start_time = time.time()
     best_move, value, move_probs = mcts.search(state)
     elapsed = time.time() - start_time
-    return best_move, value, move_probs, elapsed
+    return best_move, value, move_probs, elapsed, mcts
 
 
-def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int, num_threads: int = 12):
-    """使用 PyTorch 网络 + 多线程并行 MCTS 搜索
+def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int):
+    """使用 PyTorch 网络 + 两阶段批量 MCTS 搜索（兼容 self_play 架构）
 
-    每线程独立 MCTS 实例，共用同一个置换表。
-    主线程控制总时长（默认 60 秒），超时后统一停止并汇总结果。
+    架构：
+    - 1 棵 MCTS 树 + N 次 simulation（无双重计算）
+    - BatchEvaluator 内部动态 64 凑批 GPU 推理（无锁竞争）
+    - Phase 1 纯 CPU 收集，Phase 2 批量 GPU 评估，Phase 3 用 cached value backup
+
+    替代了 2026-06-12 之前的"12 棵独立树 + 共享 BatchCollectorNB + 同步 wait_result"设计
+    （该设计有锁竞争 + 双重 sims 计算 bug）。
     """
-    print("\n[使用 PyTorch 网络]")
+    print("\n[使用 PyTorch 网络 + 两阶段批量 GPU 推理]")
     import torch
-    # 用满 CPU 线程
+    # 用满 CPU 线程（CPU Phase 1 模拟用）
     torch.set_num_threads(16)
-    from src.network_pytorch import ChessNet as ChessNetPT, board_to_tensor
+    from src.network_pytorch import ChessNet as ChessNetPT
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
@@ -95,95 +104,32 @@ def run_with_pytorch(state: BoardState, fen: str, model_path: str, num_sims: int
     net.eval()
     print("Model loaded.")
 
-    # 创建共享的置换表和批量收集器
-    from src.mcts import MCTS as MCTS_PT
-    from src.transposition_table import TranspositionTable
-    
-    # 共享置换表（256MB, 约 4M entries）
-    tt = TranspositionTable(size_mb=256)
+    # 包装 BoardState 为 GameState（self_play 需要）
+    from src.game_state import GameState
+    from src.self_play import SelfPlayMCTS
 
-    # 每线程的 MCTS 实例
-    thread_mcts = []
-    threads = []
-    # 共享计数器：记录每棵树已完成的 search() 轮数，到达 num_sims 则退出
-    remaining = [num_sims]  # 用 list 作为可变容器跨线程共享
-    remaining_lock = threading.Lock()
+    game_state = GameState(fen)
+    print(f"SelfPlayMCTS starting (simulations={num_sims}, two-phase batch evaluator)")
 
-    def search_worker(mcts_instance):
-        """反复调用 search 直到该树的轮数用完"""
-        while True:
-            with remaining_lock:
-                if remaining[0] <= 0:
-                    break
-                remaining[0] -= 1
-            mcts_instance.search(state)
-        mcts_instance.stop()
+    # 创建 MCTS（单线程 + 内置 BatchEvaluator，零锁竞争）
+    mcts = SelfPlayMCTS(net, device, simulations=num_sims, use_tt=True)
 
-    # 启动 N 个搜索线程，每线程独立 MCTS，共享 collector + TT
-    print(f"启动 {num_threads} 个并行搜索线程 (共享 TT, 每树 {num_sims} 次模拟)...")
-    for i in range(num_threads):
-        mcts = MCTS_PT(net, num_simulations=num_sims, device=device,
-                         tt=tt)
-        thread_mcts.append(mcts)
-        t = threading.Thread(target=search_worker, args=(mcts,), daemon=True)
-        threads.append(t)
-        t.start()
-
-    # 主线程：汇总进度
     start_time = time.time()
-
-    def progress_monitor():
-        """定期汇总所有树的节点数并打印 NPS 进度"""
-        while True:
-            time.sleep(0.5)
-            if all(not t.is_alive() for t in threads):
-                break
-            total_nodes = sum(
-                sum(c.visit_count for c in mcts.root.children.values()) + (1 if mcts.root else 0)
-                for mcts in thread_mcts if mcts.root
-            )
-            elapsed = time.time() - start_time
-            nps = int(total_nodes / max(elapsed, 0.001))
-            print(f"\r  [{elapsed:.1f}s] nodes={total_nodes} nps={nps}   ", end='', flush=True)
-
-    monitor = threading.Thread(target=progress_monitor, daemon=True)
-    monitor.start()
-
-    # 等待所有搜索线程结束（主线程超时后统一叫停）
-    for t in threads:
-        t.join()
-
+    best_move, move_probs = mcts.search(game_state)
     elapsed = time.time() - start_time
 
-    # 汇总所有树的着法访问次数
-    move_visits = {}  # move -> total_visit_count
-    for mcts in thread_mcts:
-        if mcts.root and mcts.root.children:
-            for move, child in mcts.root.children.items():
-                move_visits[move] = move_visits.get(move, 0) + child.visit_count
+    # 拿根节点的均衡值
+    value = mcts.get_equilibrium_value()
+    total_visits = mcts.root.visit_count if mcts.root else 0
+    num_children = len(mcts.root.children) if mcts.root else 0
 
-    if not move_visits:
-        print("\n警告: 所有树均无展开着法，fallback...")
-        return (0, 0), 0.0, [], elapsed
+    # 输出统计
+    nps = int(num_sims / max(elapsed, 0.001))
+    print(f"\n  [两阶段汇总] 总访问={total_visits}  根子节点={num_children}  "
+          f"NPS={nps} sims/s  wall={elapsed:.3f}s")
 
-    # 取访问次数最多的着法
-    best_move = max(move_visits, key=lambda m: move_visits[m])
-    best_visits = move_visits[best_move]
-    total_visits = sum(move_visits.values())
-
-    # 概率分布基于总访问次数
-    move_probs = [(m, v / total_visits) for m, v in move_visits.items()]
-    move_probs.sort(key=lambda x: x[1], reverse=True)
-
-    # best_move 的价值
-    best_value = 0.0
-    for mcts in thread_mcts:
-        if mcts.root and best_move in mcts.root.children:
-            best_value = mcts.root.children[best_move].value
-            break
-
-    print(f"\n  [多树汇总] 总访问={total_visits}  最佳={state.move_to_uci(best_move)}({best_visits})")
-    return best_move, best_value, move_probs, elapsed
+    # best_move 转为 UCI（GameState.board 是 BoardState）
+    return best_move, value, move_probs, elapsed, mcts
 
 
 def main():
@@ -215,10 +161,10 @@ def main():
         if not os.path.exists(model_path):
             print(f"错误: 模型文件不存在: {model_path}")
             sys.exit(1)
-        best_move, value, move_probs, elapsed = run_with_pytorch(
-            state, fen, model_path, num_sims, num_threads=args.threads)
+        best_move, value, move_probs, elapsed, mcts = run_with_pytorch(
+            state, fen, model_path, num_sims)
     else:
-        best_move, value, move_probs, elapsed = run_with_numpy(state, fen, num_sims)
+        best_move, value, move_probs, elapsed, mcts = run_with_numpy(state, fen, num_sims)
 
     # 输出结果
     print("\n" + "=" * 60)
@@ -228,7 +174,9 @@ def main():
     print(f"\n最佳着法: {uci_str}")
     print(f"评估价值: {value:+.4f} ({'白优' if value > 0 else '黑优' if value < 0 else '均势'})")
     print(f"搜索用时: {elapsed:.2f} 秒")
-    total_visits = sum(v for _, v in move_probs) if move_probs else 0
+    # 总访问次数 = 根节点所有子节点的 visit_count 之和
+    # (move_probs 是归一化概率，sum=1.0，不能直接用)
+    total_visits = sum(c.visit_count for c in mcts.root.children.values()) if mcts.root else 0
     print(f"总访问次数: {total_visits}")
     if elapsed > 0:
         print(f"NPS: {int(total_visits / elapsed)} 节点/秒")
@@ -302,9 +250,7 @@ if __name__ == "__main__":
     parser.add_argument('--demo', action='store_true',
                         help='运行连续走棋演示')
     parser.add_argument('--sims', type=int, default=400,
-                        help='MCTS 模拟次数 (默认: 400)')
-    parser.add_argument('--threads', type=int, default=12,
-                        help='并行搜索线程数 (默认: 12)')
+                        help='MCTS 模拟次数 (默认: 400, 一次 search 跑 N 次 simulation)')
     args = parser.parse_args()
 
     if args.demo:

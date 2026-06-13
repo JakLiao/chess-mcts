@@ -212,28 +212,26 @@ class MCTS:
         policy_np, value_scalar = None, 0.0
 
         if self._collector is not None:
-            # 非阻塞批量评估：注册到 collector，等评估线程凑 batch
-            added = self._collector.add(self._mcts_id, node.state, legal_moves)
-            if not added:
-                # 节点已在队列中，直接用 TT 值返回
-                pass
+            # 批量评估：提交到 collector，然后等待 batch 完成
+            # add() 返回 False 表示其他线程已提交，不影响——我们仍然等待结果
+            self._collector.add(self._mcts_id, node.state, legal_moves)
+
+            # 尝试非阻塞获取（可能已被其他线程提交并完成）
+            result = self._collector.get_result_noblock(self._mcts_id, node.state)
+            if result is not None:
+                policy_np, value_scalar = result
             else:
-                # 尝试非阻塞获取结果
-                result = self._collector.get_result_noblock(self._mcts_id, node.state)
+                # 结果未就绪，阻塞等待（评估线程正在凑 batch）
+                result = self._collector.wait_result(self._mcts_id, node.state, timeout=5.0)
                 if result is not None:
                     policy_np, value_scalar = result
                 else:
-                    # 结果未就绪，阻塞等待（同时评估线程在凑 batch）
-                    result = self._collector.wait_result(self._mcts_id, node.state, timeout=5.0)
-                    if result is not None:
-                        policy_np, value_scalar = result
-                    else:
-                        # 超时：降级到同步评估
-                        with torch.no_grad():
-                            t = board_to_tensor(node.state).unsqueeze(0).to(self.device)
-                            pol, val = self.network(t)
-                        policy_np = torch.softmax(pol[0], dim=0).cpu().numpy()
-                        value_scalar = float(val[0, 0].cpu().item())
+                    # 超时：降级到同步评估
+                    with torch.no_grad():
+                        t = board_to_tensor(node.state).unsqueeze(0).to(self.device)
+                        pol, val = self.network(t)
+                    policy_np = torch.softmax(pol[0], dim=0).cpu().numpy()
+                    value_scalar = float(val[0, 0].cpu().item())
         else:
             # 无 collector，降级为同步评估
             with torch.no_grad():
@@ -375,7 +373,12 @@ class MCTS:
             probs = exp_counts / np.sum(exp_counts)
             
         return [(m, float(p)) for m, p in zip(moves, probs)]
-        
+
+    def stop(self):
+        """停止后台 collector 的批处理线程"""
+        if self._collector is not None:
+            self._collector.stop()
+
     def reset(self):
         """重置搜索树"""
         self.root = None
